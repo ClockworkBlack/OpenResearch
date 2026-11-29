@@ -16,8 +16,16 @@ _NEG = re.compile(
     r"recommend(?:ed|ations)?|cookies?|consent|gdpr|banner|advert(?:isement)?|ads?|sponsor(?:ed)?|"
     r"newsletter|subscribe|signup|popup|modal|overlay|breadcrumbs?|footer|nav|navbar|navigation|"
     r"menu|masthead|toolbar|pagination|pager|skip|widget|outbrain|taboola|hidden|sr-only|"
-    r"visually-hidden|screen-reader-text|navbox|mw-editsection|toc|noprint|paywall)(?:$|[\s_-])",
+    r"visually-hidden|screen-reader-text|navbox|mw-editsection|toc|noprint|paywall)(?=$|[\s_-])",
     re.I)
+# Words that also turn up in the class names of content: "page_content container-with-nav",
+# "wsite-not-footer", "main right-sidebar", "cms-widget". With only these, a block is dropped when it is
+# mostly links (menus, sidebars and footers are; articles are not). Every other word drops it outright.
+_WEAK_NEG = frozenset("sidebar side-bar footer nav navbar navigation menu masthead toolbar widget toc pager "
+                      "pagination".split())
+# A class that also says outright it holds the page's content keeps the block; the menu inside it is
+# then judged on its own.
+_CONTENT_WORD = re.compile(r"(?:^|[\s_-])(?:content|main|article|entry|post|story|body)(?:$|[\s_-])", re.I)
 _HIDDEN_STYLE = re.compile(r"display\s*:\s*none|visibility\s*:\s*hidden", re.I)
 # Utility classes that contain "hidden" but leave content visible (overflow-hidden clips, it doesn't hide).
 _NOT_HIDING = re.compile(r"^(?:overflow|text|truncate)(?:-[xy])?-hidden$|^[\w-]+:[\w-]*hidden$", re.I)
@@ -25,19 +33,29 @@ _NOT_HIDING = re.compile(r"^(?:overflow|text|truncate)(?:-[xy])?-hidden$|^[\w-]+
 _SHOWN_AT = re.compile(r"^[\w-]+:(?:block|flex|grid|inline|inline-block|inline-flex|inline-grid|table|contents)$")
 
 
+# Page builders name every content block "...widget..." (Elementor: elementor-widget-text-editor; also
+# SiteOrigin, Divi, Beaver Builder, WPBakery, Gutenberg, Jet, Spectra, Kadence, Bricks). In their class
+# names "widget" means a block of the page, not a sidebar gadget, so it is not a boilerplate sign there.
+_BUILDER = re.compile(r"^(?:elementor|e-con|e-|so|siteorigin|et_pb|et-|fl|vc|wpb|wp-block|jet|uagb|spectra|"
+                      r"kadence|kb|brxe|bricks|ct|oxy|thrv|tve|tcb|gb|stk|stackable)[-_]", re.I)
+
+
 def _signature(n: Node) -> str:
-    """id + class for the boilerplate check, minus classes that only look like hiding."""
+    """id + class for the boilerplate check, minus classes that only look like hiding, and without the
+    word "widget" inside page-builder class names (other words there, such as nav or menu, still count)."""
     classes = [c for c in n.get("class").split() if not _NOT_HIDING.match(c)]
     if any(_SHOWN_AT.match(c) for c in classes):
         classes = [c for c in classes if c.lower() != "hidden"]
+    classes = [re.sub(r"widgets?", "block", c, flags=re.I) if _BUILDER.match(c) else c for c in classes]
     return (n.get("id") + " " + " ".join(classes)).strip()
 
 
 # React streaming SSR: content arrives in <div hidden id="S:n"> segments that a script moves into
 # <template id="P:n"> placeholders and <!--$?--><template id="B:n">fallback<!--/$--> boundaries.
-_SEGMENT = re.compile(r'<div hidden(?:="")? id="S:(\d+)">', re.I)
+# React 19 numbers them in hexadecimal (S:a ... S:f, S:10), earlier versions in decimal.
+_SEGMENT = re.compile(r'<div hidden(?:="")? id="S:([0-9a-fA-F]+)">', re.I)
 _DIV_TAG = re.compile(r"<div\b|</div\s*>", re.I)
-_BOUNDARY_SWAP = re.compile(r'\$RC\(\s*"B:(\d+)"\s*,\s*"S:(\d+)"\s*\)')
+_BOUNDARY_SWAP = re.compile(r'\$RC\(\s*"B:([0-9a-fA-F]+)"\s*,\s*"S:([0-9a-fA-F]+)"\s*\)')
 _SUSPENSE_MARK = re.compile(r"<!--\$[?!]?-->|<!--/\$-->")
 
 
@@ -45,7 +63,7 @@ def _inline_react_segments(html: str) -> str:
     """Do what React's inline scripts would: put streamed segments where they belong."""
     if "hidden" not in html or not _SEGMENT.search(html):
         return html
-    segments, spans = {}, []
+    found = []                                          # (start, end, id, content start, content end)
     for m in _SEGMENT.finditer(html):
         depth, end = 0, None
         for t in _DIV_TAG.finditer(html, m.start()):
@@ -53,12 +71,24 @@ def _inline_react_segments(html: str) -> str:
             if depth == 0:
                 end = t
                 break
-        if end is None:
-            continue
-        segments[m.group(1)] = html[m.end():end.start()]
-        spans.append((m.start(), end.end()))
-    if not segments:
+        if end is not None:
+            found.append((m.start(), end.end(), m.group(1), m.end(), end.start()))
+    if not found:
         return html
+
+    def without_segments(a: int, b: int) -> str:       # html[a:b] minus the segments inside it
+        out, pos = [], a
+        for s, e, *_ in found:
+            if a <= s and e <= b and s >= pos:
+                out.append(html[pos:s])
+                pos = e
+        return "".join(out) + html[pos:b]
+
+    segments = {sid: without_segments(a, b) for _, _, sid, a, b in found}   # a nested one is filled on its own
+    spans = []
+    for s, e, *_ in found:
+        if not spans or s >= spans[-1][1]:
+            spans.append((s, e))
     boundaries = {b: s for b, s in _BOUNDARY_SWAP.findall(html) if s in segments}
     for a, b in reversed(spans):                       # drop the hidden copies; they get inlined below
         html = html[:a] + html[b:]
@@ -67,9 +97,9 @@ def _inline_react_segments(html: str) -> str:
         def placeholder(m):
             n = m.group(1)
             return fill(segments[n], seen | {n}) if n in segments and n not in seen else ""
-        text = re.sub(r'<template id="P:(\d+)"></template>', placeholder, text)
+        text = re.sub(r'<template id="P:([0-9a-fA-F]+)"></template>', placeholder, text)
         out, pos = [], 0
-        for m in re.finditer(r'<!--\$\?--><template id="B:(\d+)"></template>', text):
+        for m in re.finditer(r'<!--\$\?--><template id="B:([0-9a-fA-F]+)"></template>', text):
             seg = boundaries.get(m.group(1))
             if seg is None or seg in seen:
                 continue
@@ -187,8 +217,12 @@ def _strip(root: Node, main_only: bool):
             drop = True
         else:
             sig = _signature(n)
-            if sig and _NEG.search(sig) and lens[id(n)] < 0.4 * total:
-                drop = True
+            if sig and lens[id(n)] < 0.4 * total:
+                words = {m.group(0).strip(" _-\t").lower() for m in _NEG.finditer(sig)}
+                if words and not words <= _WEAK_NEG:
+                    drop = True
+                elif words:
+                    drop = not _CONTENT_WORD.search(sig) and _link_len(n) >= 0.35 * max(lens[id(n)], 1)
         if drop:
             n.remove()
 

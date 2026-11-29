@@ -73,6 +73,26 @@ class Node:
                 pass
             self.parent = None
 
+    def html(self, outer: bool = True) -> str:
+        """The node serialized back to HTML (outer: with its own tag; else only its contents)."""
+        from html import escape
+        out, stack = [], [(self, outer)]           # a stack, not recursion: broken pages nest very deep
+        while stack:
+            n, tag = stack.pop()
+            if isinstance(n, str):                 # a closing tag queued after the children
+                out.append(n)
+            elif n.tag == "#text":
+                raw = n.parent is not None and n.parent.tag in ("script", "style")
+                out.append(n.data if raw else escape(n.data, quote=False))
+            else:
+                if tag and n.tag[0] != "#":
+                    attrs = "".join(f' {k}="{escape(v)}"' if v != "" else f" {k}" for k, v in n.attrs.items())
+                    out.append(f"<{n.tag}{attrs}>")
+                    if n.tag not in VOID:
+                        stack.append((f"</{n.tag}>", False))
+                stack.extend((c, True) for c in reversed(n.children))
+        return "".join(out)
+
     def __repr__(self):
         return f"<{self.tag} {self.attrs}>" if self.tag != "#text" else repr(self.data[:40])
 
@@ -146,18 +166,23 @@ def parse(html: str) -> Node:
 
 
 # ---------------------------------------------------------------- CSS selectors
+#
+# Supported: tag, *, #id, .class, [attr], [attr=v] with = ~= ^= $= *= |= and an optional i flag,
+# the combinators (space) > + ~, selector lists (a, b), and the pseudo-classes :first-child,
+# :last-child, :only-child, :nth-child(), :nth-last-child(), :first-of-type, :last-of-type,
+# :nth-of-type(), :empty, :not(), :is(), :where(), :has() and :contains(text).
 
-_PART = re.compile(r"""
-    (?P<tag>^(?:[a-zA-Z][\w-]*|\*))
+_SIMPLE = re.compile(r"""
+    (?P<tag>(?:[a-zA-Z][\w-]*|\*))
   | \#(?P<id>[\w-]+)
   | \.(?P<cls>[\w-]+)
-  | \[\s*(?P<attr>[\w:-]+)\s*(?:(?P<op>[~^$*|]?=)\s*(?P<q>["']?)(?P<val>.*?)(?P=q))?\s*\]
-  | :(?P<pseudo>[\w-]+)(?:\((?P<arg>[^)]*)\))?
 """, re.X)
+_ATTR = re.compile(r"""\[\s*(?P<attr>[\w:-]+)\s*(?:(?P<op>[~^$*|]?=)\s*
+                      (?:"(?P<dq>[^"]*)"|'(?P<sq>[^']*)'|(?P<bare>[^\s\]]+)))?\s*(?P<flag>[iIsS])?\s*\]""", re.X)
 
 
 def _split(selector, seps):
-    """Split on separator chars that sit outside [] and ()."""
+    """Split on separator chars that sit outside [], () and quotes."""
     out, cur, depth, quote = [], [], 0, ""
     for ch in selector:
         if quote:
@@ -180,48 +205,196 @@ def _split(selector, seps):
     return out
 
 
+def _balanced(text, pos):
+    """text[pos] is '(': return (inside, index after the matching ')')."""
+    depth, quote, i = 0, "", pos
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == quote:
+                quote = ""
+        elif ch in "\"'":
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[pos + 1:i], i + 1
+        i += 1
+    raise ValueError(f"unbalanced parentheses in selector: {text!r}")
+
+
 def _compile_compound(text):
     checks, pos = [], 0
+    text = text.strip()
     while pos < len(text):
-        m = _PART.match(text, pos) if pos else _PART.match(text)
-        if not m or m.end() == pos:
-            raise ValueError(f"unsupported selector: {text!r}")
-        pos = m.end()
-        g = m.groupdict()
-        if g["tag"]:
-            if g["tag"] != "*":
-                checks.append(("tag", g["tag"].lower()))
-        elif g["id"]:
-            checks.append(("id", g["id"]))
-        elif g["cls"]:
-            checks.append(("cls", g["cls"]))
-        elif g["attr"]:
-            checks.append(("attr", g["attr"].lower(), g["op"], g["val"]))
+        ch = text[pos]
+        if ch == "[":
+            m = _ATTR.match(text, pos)
+            if not m:
+                raise ValueError(f"unsupported selector: {text!r}")
+            val = next((v for v in (m["dq"], m["sq"], m["bare"]) if v is not None), None)
+            checks.append(("attr", m["attr"].lower(), m["op"], val, bool(m["flag"] and m["flag"] in "iI")))
+            pos = m.end()
+        elif ch == ":":
+            if text.startswith("::", pos):
+                raise ValueError(f"unsupported selector: {text!r} (pseudo-elements go at the very end: "
+                                 "::text, ::html, ::outerhtml, ::attr(name))")
+            m = re.compile(r":([\w-]+)").match(text, pos)
+            if not m:
+                raise ValueError(f"unsupported selector: {text!r}")
+            name, pos, arg = m.group(1).lower(), m.end(), ""
+            if pos < len(text) and text[pos] == "(":
+                arg, pos = _balanced(text, pos)
+            checks.append(("pseudo", name, arg.strip()))
         else:
-            checks.append(("pseudo", g["pseudo"].lower(), (g["arg"] or "").strip().strip("\"'")))
+            m = _SIMPLE.match(text, pos)
+            if not m or m.end() == pos or (m["tag"] and pos != 0):
+                raise ValueError(f"unsupported selector: {text!r}")
+            if m["tag"]:
+                if m["tag"] != "*":
+                    checks.append(("tag", m["tag"].lower()))
+            elif m["id"]:
+                checks.append(("id", m["id"]))
+            else:
+                checks.append(("cls", m["cls"]))
+            pos = m.end()
     return checks
+
+
+def _compile_complex(group):
+    """'a > b + c ~ d e' -> [(' ', checks_a), ('>', checks_b), ('+', checks_c), ('~', checks_d), (' ', checks_e)].
+    The combinator stored with a part says how it relates to the part before it."""
+    parts, cur, comb = [], [], " "
+    depth, quote = 0, ""
+    text = group.strip()
+
+    def flush():
+        nonlocal cur
+        piece = "".join(cur).strip()
+        cur = []
+        if piece:
+            parts.append((comb, _compile_compound(piece)))
+            return True
+        return False
+
+    for ch in text:
+        if quote:
+            cur.append(ch)
+            if ch == quote:
+                quote = ""
+            continue
+        if ch in "\"'":
+            quote = ch
+        elif ch in "[(":
+            depth += 1
+        elif ch in "])":
+            depth -= 1
+        if depth == 0 and ch in " >+~\t\n":
+            had = flush()
+            if ch in ">+~":
+                comb = ch              # also a leading combinator, which only :has() gives meaning
+            elif had:
+                comb = " "
+            continue
+        cur.append(ch)
+    flush()
+    if text and text[-1] in ">+~":
+        raise ValueError(f"selector ends with a combinator: {group.strip()!r}")
+    return parts
 
 
 def _compile(selector):
     groups = []
     for group, _ in _split(selector, ","):
-        group = re.sub(r"\s*>\s*", ">", group.strip())
-        if not group:
-            continue
-        parts, comb = [], " "
-        for piece, sep in _split(group, " >"):
-            if piece:
-                parts.append((comb, _compile_compound(piece)))
-                comb = " "
-            if sep == ">":
-                comb = ">"
-        if parts:
-            groups.append(parts)
+        if group.strip():
+            parts = _compile_complex(group)
+            if parts:
+                groups.append(parts)
+    if not groups:
+        raise ValueError(f"empty selector: {selector!r}")
     return groups
+
+
+_CACHE: dict = {}
+
+
+def _compiled(selector):
+    got = _CACHE.get(selector)
+    if got is None:
+        got = _CACHE[selector] = _compile(selector)
+        if len(_CACHE) > 512:
+            _CACHE.clear()
+    return got
 
 
 def _elem_children(node):
     return [c for c in node.children if c.tag[0] != "#"]
+
+
+def _nth(arg, idx):
+    """Does position idx (1-based) satisfy an+b, odd, even or a number?"""
+    arg = arg.replace(" ", "").lower()
+    if arg == "odd":
+        return idx % 2 == 1
+    if arg == "even":
+        return idx % 2 == 0
+    if re.fullmatch(r"[+-]?\d+", arg):
+        return idx == int(arg)
+    m = re.fullmatch(r"([+-]?\d*)n([+-]\d+)?", arg)
+    if not m:
+        raise ValueError(f"unsupported :nth argument: {arg!r}")
+    a = int(m.group(1)) if m.group(1) not in ("", "+", "-") else (-1 if m.group(1) == "-" else 1)
+    b = int(m.group(2) or 0)
+    if a == 0:
+        return idx == b
+    return (idx - b) % a == 0 and (idx - b) // a >= 0
+
+
+def _attr_ok(node, name, op, val, nocase):
+    if name not in node.attrs:
+        return False
+    if op is None:
+        return True
+    have = node.attrs[name]
+    if nocase:
+        have, val = have.lower(), (val or "").lower()
+    val = val or ""
+    if op == "=":
+        return have == val
+    if op == "^=":
+        return bool(val) and have.startswith(val)
+    if op == "$=":
+        return bool(val) and have.endswith(val)
+    if op == "*=":
+        return bool(val) and val in have
+    if op == "~=":
+        return val in have.split()
+    if op == "|=":
+        return have == val or have.startswith(val + "-")
+    return False
+
+
+def _has(node, arg):
+    """:has(): a relative selector; it may start with > + or ~ (default: descendant)."""
+    for parts in _compiled(arg):
+        first = parts[0][0]
+        if first == ">":
+            starts = _elem_children(node)
+        elif first in "+~":
+            sibs = _elem_children(node.parent) if node.parent is not None else []
+            i = sibs.index(node) if node in sibs else -1
+            starts = sibs[i + 1:i + 2] if first == "+" else sibs[i + 1:]
+        else:
+            starts = list(node.elements())
+        # the whole relative chain must sit below (or beside) this node
+        for cand in starts:
+            pool = [cand] + (list(cand.elements()) if len(parts) > 1 else [])
+            for el in pool:
+                if _matches(el, parts, len(parts) - 1, anchor=cand, first_from=first):
+                    return True
+    return False
 
 
 def _test(node, checks):
@@ -237,67 +410,103 @@ def _test(node, checks):
             if c[1] not in node.attrs.get("class", "").split():
                 return False
         elif kind == "attr":
-            _, name, op, val = c
-            if name not in node.attrs:
-                return False
-            have = node.attrs[name]
-            if op is None:
-                continue
-            if op == "=" and have != val:
-                return False
-            if op == "^=" and not have.startswith(val):
-                return False
-            if op == "$=" and not have.endswith(val):
-                return False
-            if op == "*=" and val not in have:
-                return False
-            if op == "~=" and val not in have.split():
-                return False
-            if op == "|=" and not (have == val or have.startswith(val + "-")):
+            if not _attr_ok(node, *c[1:]):
                 return False
         else:
             _, name, arg = c
-            if name in ("first-child", "last-child", "nth-child"):
+            if name in ("first-child", "last-child", "only-child", "nth-child", "nth-last-child",
+                        "first-of-type", "last-of-type", "only-of-type", "nth-of-type", "nth-last-of-type"):
                 if node.parent is None:
                     return False
                 sibs = _elem_children(node.parent)
-                idx = sibs.index(node) + 1
-                if name == "first-child" and idx != 1:
+                if name.endswith("of-type"):
+                    sibs = [x for x in sibs if x.tag == node.tag]
+                idx, last = sibs.index(node) + 1, len(sibs) - sibs.index(node)
+                ok = {"first-child": idx == 1, "first-of-type": idx == 1,
+                      "last-child": last == 1, "last-of-type": last == 1,
+                      "only-child": len(sibs) == 1, "only-of-type": len(sibs) == 1}.get(name)
+                if ok is None:
+                    ok = _nth(arg, last if "last" in name else idx)
+                if not ok:
                     return False
-                if name == "last-child" and idx != len(sibs):
-                    return False
-                if name == "nth-child" and (not arg.isdigit() or idx != int(arg)):
+            elif name == "empty":
+                if any(ch.tag[0] != "#" or (ch.tag == "#text" and ch.data.strip()) for ch in node.children):
                     return False
             elif name == "contains":
-                if arg.lower() not in node.text().lower():
+                if arg.strip("\"'").lower() not in node.text().lower():
                     return False
             elif name == "not":
-                if _test(node, _compile_compound(arg)):
+                if any(_matches(node, parts, len(parts) - 1) for parts in _compiled(arg)):
+                    return False
+            elif name in ("is", "where", "matches", "any"):
+                if not any(_matches(node, parts, len(parts) - 1) for parts in _compiled(arg)):
+                    return False
+            elif name == "has":
+                if not _has(node, arg):
+                    return False
+            elif name in ("link", "any-link"):
+                if not (node.tag in ("a", "area") and "href" in node.attrs):
+                    return False
+            elif name == "checked":
+                if "checked" not in node.attrs and "selected" not in node.attrs:
+                    return False
+            elif name in ("disabled", "enabled"):
+                if ("disabled" in node.attrs) != (name == "disabled"):
+                    return False
+            elif name == "root":
+                if node.parent is None or node.parent.tag != "#document":
                     return False
             else:
                 raise ValueError(f"unsupported pseudo-class :{name}")
     return True
 
 
-def _matches(node, parts, i):
+def _prev_siblings(node):
+    if node.parent is None:
+        return []
+    sibs = _elem_children(node.parent)
+    i = sibs.index(node) if node in sibs else 0
+    return list(reversed(sibs[:i]))
+
+
+def _matches(node, parts, i, anchor=None, first_from=" "):
+    """Does node match parts[i], with parts[:i] matched by the right relatives?
+    anchor/first_from: inside :has(), parts[0] must be `anchor` itself (reached via first_from)."""
     if not _test(node, parts[i][1]):
         return False
     if i == 0:
-        return True
-    comb, p = parts[i][0], node.parent
+        return anchor is None or node is anchor or first_from == " " and _is_inside(node, anchor)
+    comb = parts[i][0]
     if comb == ">":
-        return p is not None and p.tag[0] != "#" and _matches(p, parts, i - 1)
+        p = node.parent
+        return p is not None and p.tag[0] != "#" and _matches(p, parts, i - 1, anchor, first_from)
+    if comb == "+":
+        prev = _prev_siblings(node)
+        return bool(prev) and _matches(prev[0], parts, i - 1, anchor, first_from)
+    if comb == "~":
+        return any(_matches(s, parts, i - 1, anchor, first_from) for s in _prev_siblings(node))
+    p = node.parent
     while p is not None and p.tag[0] != "#":
-        if _matches(p, parts, i - 1):
+        if _matches(p, parts, i - 1, anchor, first_from):
+            return True
+        if anchor is not None and p is anchor:
+            break
+        p = p.parent
+    return False
+
+
+def _is_inside(node, anchor):
+    p = node
+    while p is not None:
+        if p is anchor:
             return True
         p = p.parent
     return False
 
 
 def select(root: Node, selector: str) -> list:
-    """Descendants of root matching a CSS selector (tag, #id, .class, [attr], >, space, commas,
-    :first-child, :last-child, :nth-child(n), :not(x), :contains(text))."""
-    groups = _compile(selector)
+    """Descendants of root matching a CSS selector (see the list of supported syntax above)."""
+    groups = _compiled(selector)
     out = []
     for n in root.elements():
         for parts in groups:
@@ -308,5 +517,8 @@ def select(root: Node, selector: str) -> list:
 
 
 def select_one(root: Node, selector: str):
-    r = select(root, selector)
-    return r[0] if r else None
+    groups = _compiled(selector)
+    for n in root.elements():
+        if any(_matches(n, parts, len(parts) - 1) for parts in groups):
+            return n
+    return None

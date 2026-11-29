@@ -9,15 +9,21 @@ from .dom import Node, parse, select
 from .extract import _meta, jsonld, links
 from .markdown import Converter
 
-_SUFFIX = re.compile(r"::(text|html|attr\(([\w:-]+)\))\s*$")
+# ::text (default), ::html or ::markdown (as Markdown), ::outerhtml / ::innerhtml (raw HTML, capped),
+# ::attr(name) - also written ::attr("name")
+_SUFFIX = re.compile(r"""::(text|html|markdown|outerhtml|innerhtml|attr\(\s*["']?([\w:-]+)["']?\s*\))\s*$""", re.I)
+_RAW_CAP = 20000
 
 
 def _value(node: Node, how: str, attr: str, base: str):
     if how == "attr":
         v = node.get(attr)
         return urljoin(base, v) if attr in ("href", "src", "action") and v and base else v
-    if how == "html":
+    if how in ("html", "markdown"):
         return Converter(base).convert(node)
+    if how in ("outerhtml", "innerhtml"):
+        raw = node.html(outer=how == "outerhtml")
+        return raw if len(raw) <= _RAW_CAP else raw[:_RAW_CAP] + f"<!-- {len(raw) - _RAW_CAP} more characters -->"
     return node.text()
 
 
@@ -31,7 +37,7 @@ def _apply(root: Node, spec, base: str):
     m = _SUFFIX.search(sel)
     if m:
         sel = sel[: m.start()].strip()
-        how = "attr" if m.group(1).startswith("attr") else m.group(1)
+        how = "attr" if m.group(1).lower().startswith("attr") else m.group(1).lower()
         attr = m.group(2) or attr
     elif attr:
         how = "attr"

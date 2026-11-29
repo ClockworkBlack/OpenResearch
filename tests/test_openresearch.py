@@ -58,6 +58,55 @@ class TestDom(unittest.TestCase):
         self.assertEqual(select(doc, "li:contains(two)")[0].text(), "two bold")
         self.assertEqual(len(select(doc, "div:not(.zzz)")), 1)
 
+    def test_css_selectors(self):
+        doc = parse("<html><body><h2 id=t>Title</h2><p class='lead intro'>a</p><p lang='en-GB'>b</p><p></p>"
+                    "<ul><li>1</li><li class=x>2</li><li>3</li><li>4</li><li>5</li></ul>"
+                    "<div><span>s1</span><em>e</em><span>s2</span></div><div><b>only</b></div>"
+                    "<form><input type=checkbox checked><input name=q disabled><a href='/doc.PDF'>pdf</a>"
+                    "<a href='https://x.example/'>ext</a><a>no link</a></form>"
+                    "<table><tr><th>Date</th><th>Item</th></tr><tr><td>Mon</td><td>Budget, 2026</td></tr></table>"
+                    "</body></html>")
+        texts = lambda sel: [n.text() for n in select(doc, sel)]
+        self.assertEqual(texts("h2 + p"), ["a"])                           # adjacent sibling
+        self.assertEqual(texts("h2 ~ p"), ["a", "b", ""])                  # any later sibling
+        self.assertEqual(texts("li:nth-child(odd)"), ["1", "3", "5"])
+        self.assertEqual(texts("li:nth-child(2n+2)"), ["2", "4"])
+        self.assertEqual(texts("li:nth-last-child(-n+2)"), ["4", "5"])
+        self.assertEqual(texts("li.x ~ li:not(:last-child)"), ["3", "4"])
+        self.assertEqual(texts("div span:first-of-type, div span:last-of-type"), ["s1", "s2"])
+        self.assertEqual(texts("div > :only-child"), ["only"])
+        self.assertEqual(texts("div > em:nth-of-type(1)"), ["e"])
+        self.assertEqual(len(select(doc, "p:empty")), 1)
+        self.assertEqual(texts("p[class~=intro]"), ["a"])
+        self.assertEqual(texts("p[lang|=en]"), ["b"])
+        self.assertEqual(texts("a[href$='.pdf' i]"), ["pdf"])
+        self.assertEqual(texts("a[href*=\"x.example\"]"), ["ext"])
+        self.assertEqual(texts("form a:link"), ["pdf", "ext"])
+        self.assertEqual(len(select(doc, "input:checked")), 1)
+        self.assertEqual(select(doc, "input:disabled")[0].get("name"), "q")
+        self.assertEqual(texts("div:has(> b)"), ["only"])
+        self.assertEqual(texts("h2:has(+ p.lead)"), ["Title"])
+        self.assertEqual(texts("tr:has(td:contains('Budget, 2026')) > td:first-child"), ["Mon"])
+        self.assertEqual(texts(":is(h2, em):where(#t, em)"), ["Title", "e"])
+        self.assertEqual(texts("th:contains(Date) ~ th"), ["Item"])
+        self.assertEqual(len(select(doc, ":root")), 1)
+        for bad, hint in (("p::text b", "pseudo-elements go at the very end"), ("ul >", "ends with a combinator"),
+                          ("li:nth-child(x)", ":nth argument"), ("p:hover", "unsupported pseudo-class"),
+                          ("div:has(b", "unbalanced")):
+            with self.assertRaises(ValueError, msg=bad) as e:
+                select(doc, bad)
+            self.assertIn(hint, str(e.exception), bad)
+
+    def test_html_serializer(self):
+        doc = parse("<div class='a' data-x='1 < 2'><p>Fish &amp; chips<br>today</p><script>if (a < b) go()</script>"
+                    "<input disabled></div>")
+        div = select(doc, "div")[0]
+        self.assertEqual(div.html(), '<div class="a" data-x="1 &lt; 2"><p>Fish &amp; chips<br>today</p>'
+                                     '<script>if (a < b) go()</script><input disabled></div>')
+        self.assertEqual(select(doc, "p")[0].html(outer=False), "Fish &amp; chips<br>today")
+        deep = parse("<div>" * 3000 + "deep" + "</div>" * 3000)
+        self.assertTrue(deep.html().count("<div>") >= 1)                # no recursion limit on deep pages
+
 
 class TestExtract(unittest.TestCase):
     def setUp(self):
@@ -131,6 +180,50 @@ class TestExtract(unittest.TestCase):
         self.assertEqual(md.count("Intro paragraph"), 1)
         full = extract_html(html, "https://x.example/a", mode="full")["markdown"]
         self.assertEqual(full.count("Body paragraph"), 1)
+
+    def test_react_hex_and_nested_segments(self):
+        html = ('<html><body><main><h1>Hex ids</h1><!--$?--><template id="B:a"></template><p>Loading</p><!--/$-->'
+                '</main><div hidden id="S:a"><p>Segment a paragraph, streamed in later with enough words to count.'
+                '</p><template id="P:1f"></template><div hidden id="S:1f"><p>Segment 1f paragraph, nested inside '
+                'segment a, and long enough to be kept.</p></div></div><script>$RC("B:a","S:a")</script></body></html>')
+        md = extract_html(html, "https://x.example/a")["markdown"]
+        self.assertIn("Segment a paragraph", md)
+        self.assertIn("Segment 1f paragraph", md)
+        self.assertNotIn("Loading", md)
+        self.assertEqual(md.count("Segment 1f"), 1)
+
+    def test_page_builder_blocks_kept(self):
+        minutes = "".join(f"<li><a href='/minutes-{i}.pdf'>Board meeting minutes, March {i}, 2026</a></li>"
+                          for i in range(1, 9))
+        html = ("<html><body><header><a href='/'>Home</a></header><div class='elementor elementor-42'>"
+                "<div class='elementor-element elementor-widget elementor-widget-heading'><h1>Board</h1></div>"
+                "<div class='elementor-element elementor-widget elementor-widget-text-editor'><p>The board meets "
+                "quarterly; agendas, minutes and recordings are posted here after each meeting.</p></div>"
+                + "".join(f"<div class='elementor-element elementor-widget elementor-widget-icon-list'><h2>{y}</h2>"
+                          f"<ul>{minutes}</ul></div>" for y in (2026, 2025))
+                + "</div><div class='footer-widget'>" + "<a href='/x'>Footer link text</a> " * 10
+                + "</div></body></html>")
+        md = extract_html(html, "https://board.example/")["markdown"]
+        self.assertIn("Board meeting minutes, March 8, 2026", md)       # a builder's "widget" is a content block
+        self.assertIn("## 2025", md)
+        self.assertNotIn("Footer link text", md)                        # a real footer widget still goes
+
+    def test_weak_class_words_judged_by_links(self):
+        para = "<p>{}: the council meets on the first Monday of each month, and minutes are posted a week later.</p>"
+        html = ("<html><body><div class='nav-menu'><a href='/a'>Home page</a> <a href='/b'>About the town</a></div>"
+                "<div class='page_content container container-with-nav'><h1>Open Records</h1>"
+                + para.format("Records") + para.format("Requests")
+                + "<ul class='side-nav'><li><a href='/x'>Agendas and minutes</a></li>"
+                  "<li><a href='/y'>Budget documents</a></li></ul>"
+                "<div class='wsite-not-footer'>" + para.format("Hours") + "</div></div>"
+                "<div class='related-posts'><p>A related story that goes, even though it is plain text.</p></div>"
+                "<div class='site-footer'>" + "<a href='/p'>Privacy policy and site map</a> " * 25 + "</div>"
+                "</body></html>")
+        md = extract_html(html, "https://town.example/open-records")["markdown"]
+        self.assertIn("Records: the council meets", md)                  # "-nav" on the content wrapper
+        self.assertIn("Hours: the council meets", md)                    # "not-footer" is text, not links
+        for gone in ("Home page", "Agendas and minutes", "related story", "Privacy policy"):
+            self.assertNotIn(gone, md)
 
 
     def test_dates(self):
@@ -433,8 +526,10 @@ class TestBrowser(Base):
     def test_nothing_about_the_host_reaches_the_site(self):
         text = self.browse("/probe")
         for seen in ("zone=UTC", "webrtc=undefined", "gpc=true", "cores=8", "language=en-US",
-                     "brands=Not.A/Brand+Chromium", "automation=true"):   # automation is not hidden
+                     "automation=true"):                                  # automation is not hidden
             self.assertIn(seen, text)
+        # "Chromium" plus the decoy brand Chromium derives from its version ("Not_A Brand", "Not.A/Brand"...)
+        self.assertRegex(text, r"brands=(?:Not.A.Brand\+Chromium|Chromium\+Not.A.Brand) ;")
         self.assertNotIn("Headless", text)
         sent = {k.lower(): v for k, v in self.site.headers["/probe"].items()}
         self.assertEqual(sent["sec-gpc"], "1")
@@ -554,6 +649,20 @@ class TestStructured(unittest.TestCase):
         self.assertEqual(d["tables"][0]["caption"], "Price per kWh")
         self.assertEqual(d["jsonld"][0]["headline"], "Solar Storage Costs Fall")
         self.assertEqual(d["meta"]["author"], "Staff Writer")
+
+    def test_selector_suffixes(self):
+        html = ("<html><body><div class='card'><h3>Alpha</h3><p>Fish &amp; <b>chips</b></p>"
+                "<a data-id='7' href='/a'>more</a></div></body></html>")
+        d = extract(html, "http://shop.example/", {
+            "outer": ".card p::outerhtml", "inner": ".card p::innerhtml", "md": ".card p::markdown",
+            "id": ".card a::attr(\"data-id\")", "link": ".card a::attr(href)", "text": ".card h3::text",
+        })["data"]
+        self.assertEqual(d["outer"], "<p>Fish &amp; <b>chips</b></p>")
+        self.assertEqual(d["inner"], "Fish &amp; <b>chips</b>")
+        self.assertEqual(d["md"], "Fish & **chips**")
+        self.assertEqual((d["id"], d["link"], d["text"]), ("7", "http://shop.example/a", "Alpha"))
+        big = "<div id='b'>" + "<p>word</p>" * 5000 + "</div>"
+        self.assertIn("more characters -->", extract(big, "", {"x": "#b::outerhtml"})["data"]["x"])
 
 
 # Markup below is modelled on each engine's result page; it is not a live capture.
