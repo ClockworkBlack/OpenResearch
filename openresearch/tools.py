@@ -132,8 +132,9 @@ TOOLS = [
         "description": (
             "Structured data from a page as JSON, with no LLM guesswork: tables (as rows/records), JSON-LD, "
             "metadata, links, app state embedded by JavaScript frameworks, and your own CSS selectors. "
-            "Selector values: 'css', 'css::text', 'css::attr(href)', or "
-            "{selector, all, fields:{name: selector}} for repeated items." + _UNTRUSTED),
+            "Selector values: 'css', 'css::text', 'css::attr(href)', 'css::markdown', 'css::outerhtml' (raw HTML), "
+            "or {selector, all, fields:{name: selector}} for repeated items. CSS includes > + ~, attribute "
+            "operators, :nth-child(2n+1), :has(), :not(), :is() and :contains(text)." + _UNTRUSTED),
         "inputSchema": {"type": "object", "required": ["url"], "properties": {
             "url": _s("Page to extract from."),
             "selectors": {"type": "object", "description":
@@ -144,6 +145,8 @@ TOOLS = [
             "render": {"type": "boolean", "default": False, "description":
                        "Extract from the page as a private headless browser shows it, for tables and lists "
                        "built by JavaScript. Slow the first time (10-45s), then remembered for 6 hours."},
+            "fresh": {"type": "boolean", "default": False, "description":
+                      "With render: open the page anew instead of using a render from the last 6 hours."},
         }},
     },
 ]
