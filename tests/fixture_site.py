@@ -136,6 +136,26 @@ FIND = """<html><head><title>Search the archive</title></head><body><main><h1>Se
 <button>Sign in</button></form>
 <label>Contact <input name="contact_email"></label></main></body></html>"""
 
+# An ASP.NET WebForms page: "Next page" posts the page's view state back to it. PORT is filled in.
+GRID = """<html><head><title>Meeting archive</title></head><body><main><h1>Meeting archive</h1>
+<p>Every council meeting since 2001, with its agenda and minutes, ten to a page.</p>
+<form method="post" action="/grid" id="aspnetForm">
+<input type="hidden" name="__EVENTTARGET" value=""><input type="hidden" name="__EVENTARGUMENT" value="">
+<input type="hidden" name="__VIEWSTATE" value="dDwtMTA4MDA2NzQ0Mzs7Pg==">
+<table><tr><th>Date</th><th>Meeting</th></tr><tr><td>2 March 2026</td><td>Regular session, page one</td></tr></table>
+<a href="javascript:__doPostBack('ctl00$grid','Page$2')">Next page</a>
+<label for="note">Leave a note</label><textarea id="note" name="ctl00$note"></textarea>
+<input type="submit" name="ctl00$send" value="Send note"></form>
+<form method="post" action="http://localhost:PORT/grid"><input type="hidden" name="__VIEWSTATE" value="x">
+<input type="submit" value="Elsewhere"></form>
+<script>function __doPostBack(t, a) { const f = document.getElementById('aspnetForm');
+  f.__EVENTTARGET.value = t; f.__EVENTARGUMENT.value = a; f.submit(); }</script></main></body></html>"""
+
+GRID_PAGE_2 = """<html><head><title>Meeting archive</title></head><body><main><h1>Meeting archive, page 2</h1>
+<p>Older council meetings, with their agendas and minutes.</p>
+<table><tr><th>Date</th><th>Meeting</th></tr><tr><td>12 January 2026</td><td>Regular session, page two</td></tr></table>
+</main></body></html>"""
+
 # Writes what the page can see about the browser into the page, for the privacy test.
 PROBE = """<html><head><title>Probe</title></head><body><main><h1>What the page sees</h1><p id="out">waiting</p></main>
 <script>const d = navigator.userAgentData;
@@ -212,6 +232,12 @@ class Site:
                 except ValueError:                # a form post: recorded, so a test can say none arrived
                     body = raw.decode("utf-8", "replace")
                 site.posts.append((self.path, self.headers.get("Authorization", ""), body))
+                if self.path.split("?")[0] == "/grid":     # an ASP.NET postback
+                    from urllib.parse import parse_qs
+                    form = parse_qs(body) if isinstance(body, str) else {}
+                    if form.get("__EVENTARGUMENT") == ["Page$2"] and form.get("__VIEWSTATE"):
+                        return self._send(200, GRID_PAGE_2)
+                    return self._send(200, "<html><body><main><h1>Note sent</h1></main></body></html>")
                 if self.headers.get("Authorization") != "Bearer tvly-good":
                     return self._send(401, '{"detail": "bad key"}', "application/json")
                 self._send(200, json.dumps({"results": [
@@ -242,7 +268,8 @@ class Site:
                          "/": "<html><body><main><h1>Home</h1><p><a href='/article'>Article</a> <a href='/docs/a'>Docs</a></p></main></body></html>"}
                 pages.update({"/consent": CONSENT, "/more": MORE, "/more/items": MORE_ITEMS, "/scroll": SCROLL,
                               "/find": FIND, "/probe": PROBE,
-                              "/leaky": LEAKY.replace("PORT", str(self.server.server_port))})
+                              "/leaky": LEAKY.replace("PORT", str(self.server.server_port)),
+                              "/grid": GRID.replace("PORT", str(self.server.server_port))})
                 if path in pages:
                     return self._send(200, pages[path])
                 if path == "/find/results":

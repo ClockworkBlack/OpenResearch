@@ -20,6 +20,9 @@ machine using it, and then to read the page as a person would see it:
   redirect is discarded. Pages open only where robots.txt allows.
 - It reads and hands nothing over. It will not type into password, email, phone, payment or other
   personal-detail fields, or into sign-in forms, and a form that would POST to a new page is stopped.
+  The one exception is a postback: ASP.NET and JSF sites page through tables, switch tabs and run
+  their own search by posting the page's state back to the same site. Those are followed, unless a
+  step typed into a message box (a comment or contact field), so a message is never sent.
 
 It does not solve CAPTCHAs or bot checks, or hide that it is automated (`navigator.webdriver` stays
 true). A site that refuses automated readers is reported as such.
@@ -276,7 +279,32 @@ def is_tracker(host: str) -> bool:
 
 
 def _site(host: str) -> str:
-    return ".".join((host or "").lower().rstrip(".").split(".")[-2:])
+    host = (host or "").lower().rstrip(".")
+    if ":" in host or host.replace(".", "").isdigit():      # an IP address is a site of its own
+        return host
+    return ".".join(host.split(".")[-2:])
+
+
+# The page's own state, posted back to it: how ASP.NET WebForms and JSF pages page through a table,
+# switch a tab, sort or search (form-encoded, or multipart with name="...").
+_POSTBACK = re.compile(r'(?:^|&|name=")(?:__EVENTTARGET|__VIEWSTATE|[^=&"]*(?:javax|jakarta)\.faces\.ViewState[^=&"]*)(?:=|")')
+_MESSAGE_NAME = re.compile(r"\b(?:comments?|message|messages|feedback|review|reply|replies|subject|notes?|"
+                           r"question|enquiry|inquiry|description|post ?body|your ?text)\b")
+_SEARCHY = re.compile(r"\b(?:search|find|query|q|keywords?|look ?up|filter)\b")
+
+
+def is_postback(body: str) -> bool:
+    """A form post that carries an ASP.NET or JSF page's view state back to it."""
+    return bool(_POSTBACK.search(body or ""))
+
+
+def message_field(info: dict) -> bool:
+    """A box for writing to the site (a comment, a contact message) rather than for searching it."""
+    words = " ".join(str(info.get(k) or "") for k in ("name", "id", "label", "placeholder"))
+    words = re.sub(r"[\W_]+", " ", re.sub(r"([a-z])([A-Z])", r"\1 \2", words)).lower()
+    if _SEARCHY.search(words):
+        return False
+    return str(info.get("type") or "").lower() == "textarea" or bool(_MESSAGE_NAME.search(words))
 
 
 def refuse_field(info: dict) -> str:
@@ -427,6 +455,8 @@ class _Guard:
         self.skip = _SKIP_TYPES if styles else _SKIP_TYPES | {"stylesheet"}
         self.site = ""                     # the page being read: its own requests are never "trackers"
         self.allow_post_until = 0.0        # a cookie banner's "reject" may post a form
+        self.wrote = False                 # a step typed into a message box: no postback is followed after it
+        self.postbacks = 0
         self.stopped = Counter()
         self.robots: list = []             # page addresses robots.txt does not allow
         self.tainted = ""                  # something arrived from a private address after a redirect
@@ -443,20 +473,25 @@ class _Guard:
             self._hosts[key] = self.f.check_url(url)
         return self._hosts[key]
 
-    def verdict(self, url: str, kind: str, navigation: bool, top: bool, method: str, main: bool = True) -> str:
+    def verdict(self, url: str, kind: str, navigation: bool, top: bool, method: str, main: bool = True,
+                body: str = "") -> str:
         """'' to let a request through, else the reason it is stopped. `top`: a tab's own page rather
-        than a frame in it; `main`: the main tab rather than a pop-up."""
+        than a frame in it; `main`: the main tab rather than a pop-up; `body`: what a POST sends."""
         if self._blocked_host(url):
             return "private"
         if top and navigation and not main:   # a pop-up: noted, and opened in the main tab if a step asked for it
             self.opened = url
             return "popup"
         if top and navigation:
+            posted = False
             if method not in ("GET", "HEAD") and time.monotonic() > self.allow_post_until:
-                return "form"
+                if self.wrote or not is_postback(body) or _site(urlsplit(url).hostname) != self.site:
+                    return "form"
+                posted = True
             if self.f.cfg.respect_robots and not self.f.allowed(url):
                 self.robots.append(url)
                 return "robots"
+            self.postbacks += posted
             self.site = _site(urlsplit(url).hostname)
             return ""
         if kind in self.skip and not navigation:
@@ -475,7 +510,13 @@ class _Guard:
                 main = req.frame.page is self.page
             except Exception:              # no frame yet: a navigation like that is a new tab opening
                 top, main = navigation, False
-            why = self.verdict(req.url, req.resource_type, navigation, top, req.method, main)
+            body = ""
+            if navigation and req.method == "POST":
+                try:
+                    body = (req.post_data_buffer or b"")[:200000].decode("utf-8", "replace")
+                except Exception:
+                    pass
+            why = self.verdict(req.url, req.resource_type, navigation, top, req.method, main, body)
             if why:
                 self.stopped[why] += 1
                 return route.abort("blockedbyclient")
@@ -653,9 +694,12 @@ def _type(page, guard, step):
     el = _field(page, into)
     if el is None:
         return False, f'no field "{into}" on the page' if into else "no search box on the page"
-    why = refuse_field(el.evaluate(_FIELD_INFO))
+    info = el.evaluate(_FIELD_INFO)
+    why = refuse_field(info)
     if why:
         return False, f"refused: {why} (browse never signs in or types personal details)"
+    if message_field(info):                # typing is fine; sending it to the site is not
+        guard.wrote = True
     el.fill(step["type"], timeout=_ms(trace.clamp(5, 1)))
     if step.get("submit", True):
         el.press("Enter", timeout=_ms(trace.clamp(5, 1)))
@@ -737,7 +781,9 @@ def _act(page, guard: _Guard, step: dict) -> tuple:
     if len(guard.robots) > robots0:
         return False, f"stopped: robots.txt does not allow {guard.robots[-1]}"
     if guard.stopped["form"] > forms0:
-        return False, "stopped: that form would post data to the site, and browse only reads"
+        return False, ("stopped: that form would send the typed message to the site, and browse never sends "
+                       "messages" if guard.wrote else "stopped: that form would post data to the site, and browse "
+                       "only reads")
     if page.url != url0:
         return True, f"done, now at {page.url}"
     if after != before:
@@ -755,7 +801,8 @@ def visit(f, url: str, actions: list = (), *, styles: bool = False, controls: bo
     from playwright.sync_api import sync_playwright  # type: ignore
     slot = _slot(f.cfg.render_concurrency)
     if not slot.acquire(timeout=max(trace.remaining(30) - 8, 0.1)):
-        v.error = "skipped: another page was open in the browser and time ran short"
+        v.error = ("skipped: the browser was busy with another page until time ran short (one page at a time "
+                   "on this server); ask for this page on its own")
         return v
     guard, t0 = _Guard(f, styles), time.monotonic()
     try:
@@ -773,6 +820,7 @@ def visit(f, url: str, actions: list = (), *, styles: bool = False, controls: bo
         v.html, v.controls, v.error = "", [], f"blocked: the page reached a private-network address ({guard.tainted})"
     trace.event("browser", url=url, ms=int((time.monotonic() - t0) * 1000), actions=len(actions),
                 consent=v.consent, **({"note": v.error} if v.not_html else {"error": v.error}),
+                **({"postbacks": guard.postbacks} if guard.postbacks else {}),
                 **{f"stopped_{k}": n for k, n in guard.stopped.items()})
     return v
 
@@ -865,10 +913,11 @@ def _capture(page, want_controls: bool) -> tuple:
     return page.url, html, controls
 
 
-def render(f, url: str):
-    """HTML of a page after its scripts have run, or None (the reason goes to the call log)."""
+def render(f, url: str) -> tuple:
+    """(HTML of the page after its scripts have run, '') or (None, why not); the reason is logged too."""
     v = visit(f, url)
     if v.error or not v.html:
-        trace.event("render", url=url, error=v.error or "the browser returned no page")
-        return None
-    return v.html
+        why = v.error or "the browser returned no page"
+        trace.event("render", url=url, error=why)
+        return None, why
+    return v.html, ""

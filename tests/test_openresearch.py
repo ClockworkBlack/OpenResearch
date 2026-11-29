@@ -322,6 +322,40 @@ class TestFetch(Base):
         self.assertTrue(read(f2, self.base + "/private/secret").ok)
         f2.close()
 
+    def test_robots_is_read_once_for_pages_asked_for_together(self):
+        before = self.site.hits.get("/robots.txt", 0)
+        pages = read_many(self.f, [self.base + p for p in ("/article", "/docs/a", "/docs/b", "/docs/c", "/blog")])
+        self.assertTrue(all(p.ok for p in pages), [p.error for p in pages])
+        self.assertEqual(self.site.hits.get("/robots.txt", 0) - before, 1)
+
+    def test_time_wasters_are_not_repeated(self):
+        import time
+        n, t0 = self.site.hits.get("/slow", 0), time.monotonic()
+        r = self.f.fetch(self.base + "/slow", timeout=1, retries=2)     # a timeout is not tried again
+        self.assertIn("timed out", r.error)
+        self.assertEqual(self.site.hits["/slow"] - n, 1)
+        self.assertLess(time.monotonic() - t0, 2.5)
+        import socket
+        with socket.socket() as s:                                       # a port nothing listens on
+            s.bind(("127.0.0.1", 0))
+            closed = f"http://127.0.0.1:{s.getsockname()[1]}"
+        first = self.f.fetch(closed + "/a", retries=2)
+        self.assertIn("refused", first.error)
+        t0 = time.monotonic()
+        again = self.f.fetch(closed + "/b")                              # the same host: not asked again for now
+        self.assertIn("was not asked again", again.error)
+        self.assertLess(time.monotonic() - t0, 0.2)
+        self.assertTrue(self.f.fetch(self.base + "/article").ok)        # other hosts are unaffected
+
+    def test_out_of_time_is_not_blamed_on_the_site(self):
+        from openresearch import trace
+        self.f.cfg.min_delay = 0.5
+        self.assertTrue(self.f.fetch(self.base + "/robots.txt", robots=False).ok)
+        with trace.active(trace.Trace("fetch", {}, budget=1.2)):
+            self.assertTrue(self.f.fetch(self.base + "/article").ok)
+            r = self.f.fetch(self.base + "/docs/a")                      # its turn would come after the call ends
+        self.assertEqual(r.error, "skipped: this call's time limit was reached first")
+
     def test_private_network_guard(self):
         f = Fetcher(Config(cache_dir=self.tmp.name + "3"))
         for url in (self.base + "/article", "http://localhost/x", "http://169.254.169.254/latest/meta-data",
@@ -359,7 +393,7 @@ class TestFetch(Base):
         import openresearch.page as P
         shell = "<html><body><main><h1>Rendered headline</h1><p>" + "Words from the browser. " * 30 + "</p></main></body></html>"
         self.f.cfg.render = "ask"                                              # the default
-        with mock.patch.object(P, "_render_js", return_value=shell) as browser, \
+        with mock.patch.object(P, "_render_js", return_value=(shell, "")) as browser, \
                 mock.patch.object(P, "browser_available", return_value=True):
             p = read(self.f, self.base + "/spa")                               # not asked: no browser, no wait
             self.assertEqual(browser.call_count, 0)
@@ -389,11 +423,13 @@ class TestFetch(Base):
             if "web.archive.org" in url else real_fetch(url, **kw)
         try:
             p = read(self.f, self.base + "/missing")
+            slow = read(self.f, self.base + "/slow", timeout=1)          # no answer in time: the Archive too
         finally:
             self.f.get_json, self.f.fetch = real_json, real_fetch
         self.assertTrue(p.ok, p.error)
         self.assertEqual((p.via, p.snapshot[:8]), ("wayback", "20250101"))
         self.assertIn("Internet Archive copy from 20250101", p.render())
+        self.assertEqual((slow.via, slow.ok), ("wayback", True))
 
     def test_blocked_pages_say_why_and_fail_fast(self):
         p = read(self.f, self.base + "/challenge")
@@ -444,6 +480,28 @@ class TestBrowserOffline(Base):
         for info in allowed:
             self.assertEqual(refuse_field(info), "", info)
 
+    def test_postbacks_on_the_same_site_and_message_boxes(self):
+        import openresearch.browser as B
+        for body in ("__EVENTTARGET=ctl00%24grid&__EVENTARGUMENT=Page%242&__VIEWSTATE=abc",
+                     "form1=form1&j_id1%3Ajavax.faces.ViewState%3A0=-123%3A456", "jakarta.faces.ViewState=1",
+                     '--b\r\nContent-Disposition: form-data; name="__VIEWSTATE"\r\n\r\nabc'):
+            self.assertTrue(B.is_postback(body), body)
+        for body in ("topic=widgets", "q=__VIEWSTATE", ""):
+            self.assertFalse(B.is_postback(body), body)
+        self.assertTrue(B.message_field({"type": "textarea", "name": "ctl00$note"}))
+        self.assertTrue(B.message_field({"type": "text", "label": "Your comment"}))
+        self.assertFalse(B.message_field({"type": "textarea", "label": "Search the archive"}))
+        self.assertFalse(B.message_field({"type": "search", "name": "q"}))
+        self.assertEqual([B._site(h) for h in ("www.city.gov", "127.0.0.1", "::1")], ["city.gov", "127.0.0.1", "::1"])
+        g, page, state = B._Guard(self.f, False), self.base + "/grid", "__VIEWSTATE=abc&__EVENTTARGET=x"
+        self.assertEqual(g.verdict(page, "document", True, True, "GET"), "")
+        self.assertEqual(g.verdict(page, "document", True, True, "POST", body=state), "")
+        self.assertEqual(g.verdict(page, "document", True, True, "POST", body="topic=widgets"), "form")
+        self.assertEqual(g.verdict("http://localhost:9/grid", "document", True, True, "POST", body=state), "form")
+        g.wrote = True                                                   # after typing into a message box
+        self.assertEqual(g.verdict(page, "document", True, True, "POST", body=state), "form")
+        self.assertEqual(g.postbacks, 1)
+
     def test_trackers_and_a_plain_browser_identity(self):
         from openresearch.browser import client_hints, is_tracker, plain_user_agent
         self.assertTrue(is_tracker("www.google-analytics.com"))
@@ -481,7 +539,7 @@ class TestBrowserOffline(Base):
     def test_a_refused_page_is_tried_in_a_browser_when_asked(self):
         import openresearch.page as P
         shell = "<html><body><main><h1>Let in</h1><p>" + "The browser was let in. " * 30 + "</p></main></body></html>"
-        with mock.patch.object(P, "_render_js", return_value=shell) as browser:
+        with mock.patch.object(P, "_render_js", return_value=(shell, "")) as browser:
             self.assertIn("browser check", read(self.f, self.base + "/challenge").error)
             self.assertEqual(browser.call_count, 0)                      # not asked: no browser
             p = read(self.f, self.base + "/challenge", render="always")
@@ -489,9 +547,15 @@ class TestBrowserOffline(Base):
             self.assertIn("The browser was let in", p.markdown)
             self.assertFalse(read(self.f, self.base + "/missing", render="always").ok)   # 404: gone, not refused
             self.assertEqual(browser.call_count, 1)
-        with mock.patch.object(P, "_render_js", return_value=None):
+        with mock.patch.object(P, "_render_js", return_value=(None, "the browser returned no page")):
             p = read(self.f, self.base + "/challenge", render="always", max_age=0)
-            self.assertIn("a browser could not open it either", p.error)
+            self.assertIn("a browser could not open it either (the browser returned no page)", p.error)
+        busy = "skipped: the browser was busy with another page until time ran short"
+        with mock.patch.object(P, "_render_js", return_value=(None, busy)), \
+                mock.patch.object(P, "browser_available", return_value=True):
+            p = read(self.f, self.base + "/spa", render="always", max_age=0)
+            self.assertIn("the browser was not opened: the browser was busy with another page", p.error)
+            self.assertNotIn("loaded it", p.error)
 
 
 def _chromium_starts() -> bool:
@@ -584,6 +648,18 @@ class TestBrowser(Base):
         timeline = trace_text = call(self.f, "log", {"id": self.f.log.recent(1)[0]["id"]})
         self.assertIn("stopped_tracker=1", timeline)
         self.assertIn("stopped_private=1", trace_text)
+
+    def test_postbacks_page_through_but_never_send_a_message(self):
+        posts = lambda: [path for path, *_ in self.site.posts if path == "/grid"]
+        text = self.browse("/grid", {"click": "Next page"})
+        self.assertIn("Regular session, page two", text)
+        self.assertEqual(len(posts()), 1)
+        text = self.browse("/grid", {"click": "Elsewhere"})                 # posting to another site: stopped
+        self.assertIn("stopped: that form would post data", text)
+        text = self.browse("/grid", {"type": "Hello", "into": "Leave a note", "submit": False}, {"click": "Send note"})
+        self.assertIn("browse never sends messages", text)
+        self.assertIn("Regular session, page one", text)
+        self.assertEqual(len(posts()), 1)                                  # nothing more reached the site
 
     def test_scrolling_loads_more(self):
         text = self.browse("/scroll", {"scroll": 5})

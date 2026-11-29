@@ -137,9 +137,9 @@ vertical `discussions` (Hacker News) plus `research` with `X review`, `X problem
 `feeds` with the sites (their feeds are found for you) or feed URLs, `days` for the window and `query` to
 keep one topic; `per_feed` stops one busy feed crowding out the rest; `read: 3` reads the newest articles.
 Useful feed URLs: GitHub releases `https://github.com/<owner>/<repo>/releases.atom`, commits
-`.../commits/<branch>.atom`; a subreddit `https://www.reddit.com/r/<name>/.rss`; YouTube channel
-`https://www.youtube.com/feeds/videos.xml?channel_id=<id>`; arXiv category `https://rss.arxiv.org/rss/cs.IR`.
-Some of these sites limit automated readers; the result says so when a feed cannot be read.
+`.../commits/<branch>.atom`; arXiv category `https://rss.arxiv.org/rss/cs.IR`; most news sites, blogs and
+government newsrooms (give the site and its feed is found). Reddit and YouTube feeds are closed to
+automated readers by their robots.txt, so they cannot be read.
 
 **Data in tables**
 `extract` with `want: ["tables"]`, or `selectors` for repeated items; it returns JSON without guessing.
@@ -152,7 +152,9 @@ For a table built by JavaScript, add `render: true`.
 `{"wait": "Results"}` for slow content. The reply lists each step's outcome and the page's buttons,
 fields and dropdowns, so the next call can pick up from there; each call starts from a fresh, empty
 browser. Type search terms only: personal-detail and sign-in fields are refused, and forms that post
-data are stopped. Many sites' robots.txt disallow their search pages; the step then says so.
+data are stopped, except the postbacks that ASP.NET and JSF sites (many government and court portals)
+use for "Next", tabs, dropdowns and their own search. Many sites' robots.txt disallow their search
+pages; the step then says so.
 """
 
 TROUBLESHOOTING = """\
@@ -180,6 +182,19 @@ failed, which pages could not be read and why, and suggestions. `log` with `stat
   `render: true` tries the private browser once, before the archived copy; if that fails too, move on.
 - **The content is behind a button, tab, "Load more" or the site's own search**: `browse` with `actions`.
   When a step fails, the reply says why and lists the controls the page does have.
+- **Meeting, agenda and records portals** (BoardDocs, Simbli, Legistar, Granicus, CivicClerk and
+  similar) build their lists with JavaScript: `fetch` with `render: true`, or `browse` to choose a year
+  or a board, or to go to the next page.
+- **Slow sites**: small government and city sites often take 20-50s a page. `fetch` two or three of
+  their pages per call, each with `query`, rather than ten at once; the call's time limit cuts off the
+  rest.
+- **Old, moved or vanished pages**: `fetch` the page itself. When it is blocked, gone or does not
+  answer, the Internet Archive's copy is tried for you and labelled with its date. Read
+  `web.archive.org` yourself only for an older version of a page, and stop when it refuses connections.
+- **Sites closed to automated readers**: reddit.com, facebook.com, instagram.com, x.com and linkedin.com
+  disallow readers like this one in robots.txt, so neither their pages nor their feeds can be read.
+  Use the search snippet, or the same news from other sources. YouTube limits readers (HTTP 429) and
+  its pages hold little text; look for coverage of the video instead.
 """
 
 

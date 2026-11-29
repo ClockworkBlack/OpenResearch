@@ -21,6 +21,9 @@ _OUT_OF_TIME = "skipped: this call's time limit was reached first"
 _RENDER_TTL = 6 * 3600                # a rendered page is remembered this long: asking again is instant
 _BLOCKED = frozenset((401, 403, 404, 406, 410, 429, 451, 500, 502, 503, 504))
 _BROWSER_MAY_HELP = frozenset((403, 406, 503))   # refusals a real browser sometimes gets past
+# No answer at all: the site is down, too slow or refusing connections. The Internet Archive may have it.
+_UNANSWERED = re.compile(r"timed out|refused|reset|unreachable|no route to host|name or service not known|"
+                         r"nodename nor servname|getaddrinfo failed", re.I)
 _JS_HINT = re.compile(r'id=["\'](?:root|app|__next|__nuxt)["\']|ng-app|enable javascript|requires javascript|'
                       r'__NEXT_DATA__|data-reactroot', re.I)
 
@@ -249,33 +252,33 @@ def browser_available() -> bool:
     return available()
 
 
-def _render_js(f: Fetcher, url: str):
-    """HTML of the page after its scripts ran, from a private headless browser (see browser.py), or
-    None, with the reason in the call log. Only `render_concurrency` browsers run at once."""
+def _render_js(f: Fetcher, url: str) -> tuple:
+    """(HTML of the page after its scripts ran, '') from a private headless browser (see browser.py), or
+    (None, why not). Only `render_concurrency` browsers run at once."""
     from .browser import render
     return render(f, url)
 
 
 def _rendered(f: Fetcher, url: str, max_age: int | None) -> tuple:
-    """(html or None, rendered_at, opened_browser) for a page as a browser shows it. A render from the
-    last 6 hours is reused unless max_age is 0, so asking again is instant."""
+    """(html or None, rendered_at, opened_browser, why_not) for a page as a browser shows it. A render
+    from the last 6 hours is reused unless max_age is 0, so asking again is instant."""
     key = "rendered:" + url
     if max_age != 0:
         saved = f.cache.get(key)
         if saved is not None and time.time() - saved.fetched_at <= _RENDER_TTL:
             trace.event("render", url=url, cached=True, chars=len(saved.body))
-            return saved.text, saved.fetched_at, False
+            return saved.text, saved.fetched_at, False, ""
     if trace.remaining(99) <= 10:
-        return None, 0.0, False
+        return None, 0.0, False, "skipped: too little of this call's time was left to open the browser"
     t0 = time.monotonic()
-    html = _render_js(f, url)
+    html, why = _render_js(f, url)
     if not html:                              # failures are logged by the browser with the reason
-        return None, 0.0, True
+        return None, 0.0, not why.startswith("skipped"), why
     now = time.time()
     trace.event("render", url=url, ms=int((time.monotonic() - t0) * 1000), chars=len(html))
     f.cache.put(key, Response(url=key, final_url=url, status=200, headers={"content-type": "text/html; charset=utf-8"},
                               body=html.encode("utf-8"), fetched_at=now))
-    return html, now, True
+    return html, now, True, ""
 
 
 # ------------------------------------------------------------------ public
@@ -309,7 +312,7 @@ def _read(f: Fetcher, url: str, *, query: str = "", max_tokens: int = 6000, offs
     page = Page(url=url, final_url=r.final_url or r.url, status=r.status, via=r.via,
                 content_type=r.content_type, fetched_at=r.fetched_at)
     data = None
-    rendered_once, wanted = False, False
+    rendered_once, wanted, browser_why = False, False, ""
     if r.ok and trace.expired():              # no time left to parse it: say so instead of running over
         page.error = _OUT_OF_TIME
         return page
@@ -320,7 +323,7 @@ def _read(f: Fetcher, url: str, *, query: str = "", max_tokens: int = 6000, offs
         wanted = render == "always" or (render == "auto" and thin and bool(_JS_HINT.search(r.text)))
         html = None
         if is_html and wanted:                    # rendered in the last 6 hours: that copy, no browser, no wait
-            html, page.rendered_at, rendered_once = _rendered(f, r.final_url or url, max_age)
+            html, page.rendered_at, rendered_once, browser_why = _rendered(f, r.final_url or url, max_age)
         if html:                                  # freshly rendered or remembered
             rendered = extract_html(html, r.final_url or url, mode, links, images)
             if len(rendered.get("markdown", "")) > len(data.get("markdown", "")):
@@ -330,11 +333,12 @@ def _read(f: Fetcher, url: str, *, query: str = "", max_tokens: int = 6000, offs
     # render, see whether a browser is let in, before falling back to an archived copy.
     if not r.ok and render == "always" and r.status in _BROWSER_MAY_HELP and retry:
         where = r.final_url or r.url
-        html, page.rendered_at, rendered_once = _rendered(f, where, max_age)
+        html, page.rendered_at, rendered_once, browser_why = _rendered(f, where, max_age)
         got = extract_html(html, where, mode, links, images) if html else {}
         if got.get("markdown", "").strip() and not got.get("empty"):
             data, page.via, page.status, page.content_type = got, "rendered", 200, "text/html"
-    if data is None and fallback and r.status in _BLOCKED and retry and trace.remaining(99) > 6:
+    gone = r.status in _BLOCKED or (r.status == 0 and bool(_UNANSWERED.search(r.error)))
+    if data is None and fallback and gone and retry and trace.remaining(99) > 6:
         wr, ts = _wayback(f, url)
         if wr is not None:
             data = _convert(wr, mode, links, images)
@@ -344,8 +348,9 @@ def _read(f: Fetcher, url: str, *, query: str = "", max_tokens: int = 6000, offs
             else:
                 data = None
     if data is None:
-        page.error = (r.error or f"HTTP {r.status}") + ("; a browser could not open it either (the log says why)"
-                                                         if rendered_once else "")
+        page.error = (r.error or f"HTTP {r.status}") + (
+            f"; a browser could not open it either ({browser_why or 'the log says why'})" if rendered_once else
+            f"; the browser was not tried ({browser_why.removeprefix('skipped: ')})" if browser_why else "")
         return page
     if data.get("error"):
         page.error = data["error"]
@@ -354,8 +359,11 @@ def _read(f: Fetcher, url: str, *, query: str = "", max_tokens: int = 6000, offs
     if not page.markdown.strip() or data.get("empty"):
         page.markdown = ""
         js = _JS_HINT.search(r.text)
-        if page.via == "rendered" or rendered_once:
+        if page.via == "rendered" or (rendered_once and not browser_why):
             why = " (the browser loaded it, but no article text appeared: the site may need longer, or hide its text from automated readers)"
+        elif browser_why:
+            why = (f" (it is built by JavaScript, and the browser "
+                   f"{'could not load it: ' + browser_why if rendered_once else 'was not opened: ' + browser_why.removeprefix('skipped: ')})")
         elif js and browser_available() and render != "never" and not wanted:
             why = (" (it is built by JavaScript: ask again with render: true to load it in a browser; that takes "
                    "10-45s the first time, then the page is remembered for 6 hours)")

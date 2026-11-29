@@ -30,6 +30,15 @@ except ImportError:  # optional
 
 _RETRY_STATUS = frozenset((429, 500, 502, 503, 504))
 _OUT_OF_TIME = "skipped: this call's time limit was reached first"
+# A host that refuses connections, or cannot be reached at all, is not asked again for this long:
+# asking again straight away fails the same way and costs seconds each time.
+_DOWN_FOR = 90.0
+_UNREACHABLE = re.compile(r"refused|unreachable|no route to host", re.I)
+# Not worth a second try in the same call: a timeout (it costs a whole timeout again, and a server that did not
+# answer in time rarely answers a moment later), or an error that will not change.
+_FINAL_ERROR = re.compile(r"403|407|certificate|larger than|decompress|timed out|timeout|refused|unreachable|"
+                          r"no route to host|name or service not known|nodename nor servname|getaddrinfo failed|"
+                          r"still arriving", re.I)
 _REDIRECT = frozenset((301, 302, 303, 307, 308))
 
 
@@ -204,6 +213,9 @@ class Fetcher:
         self._host_locks: dict = {}
         self._host_last: dict = {}
         self._robots: dict = {}
+        self._robots_until: dict = {}        # origin -> when a robots.txt that could not be read is asked for again
+        self._robots_locks: dict = {}        # one reader per origin; the others wait for its answer
+        self._down: dict = {}                # host -> (until, error) after it refused a connection
 
     def close(self):
         self.cache.close()
@@ -238,20 +250,38 @@ class Fetcher:
         return ""
 
     # ------------------------------------------------------------ robots
+    def _robots_known(self, origin: str):
+        """(True, parser or None) when this origin's robots.txt has been read, else (False, None)."""
+        if origin in self._robots and time.monotonic() < self._robots_until.get(origin, float("inf")):
+            return True, self._robots[origin]
+        return False, None
+
     def _robots_for(self, origin: str):
         with self._lock:
-            if origin in self._robots:
-                return self._robots[origin]
-        rp = None
-        r = self.fetch(origin + "/robots.txt", robots=False, max_age=86400, timeout=6, retries=0)
-        if r.status == 200 and "<html" not in r.text[:500].lower():
-            rp = urllib.robotparser.RobotFileParser()
-            rp.parse(r.text.splitlines())
-        with self._lock:
-            self._robots[origin] = rp
-            # a Crawl-delay spaces out page requests; reading robots.txt itself does not start that clock
-            self._host_last.pop(urlsplit(origin).netloc, None)
-        return rp
+            known, rp = self._robots_known(origin)
+            if known:
+                return rp
+            lock = self._robots_locks.setdefault(origin, threading.Lock())
+        with lock:                           # pages of one site asked for at once: robots.txt is read once
+            with self._lock:
+                known, rp = self._robots_known(origin)
+                if known:
+                    return rp
+            r = self.fetch(origin + "/robots.txt", robots=False, max_age=86400, timeout=6, retries=0)
+            if r.error.startswith("skipped"):  # not asked at all (this call ran out of time): nothing learned
+                return None
+            if r.status == 200 and "<html" not in r.text[:500].lower():
+                rp = urllib.robotparser.RobotFileParser()
+                rp.parse(r.text.splitlines())
+            with self._lock:
+                self._robots[origin] = rp
+                if r.status == 0 or r.status >= 500:   # unreadable for now: read it again in a while
+                    self._robots_until[origin] = time.monotonic() + 600
+                else:
+                    self._robots_until.pop(origin, None)
+                # a Crawl-delay spaces out page requests; reading robots.txt itself does not start that clock
+                self._host_last.pop(urlsplit(origin).netloc, None)
+            return rp
 
     def allowed(self, url: str) -> bool:
         s = urlsplit(url)
@@ -288,15 +318,22 @@ class Fetcher:
             pause = self._host_last.get(host, 0) + wait - time.monotonic()
             if pause > 0:
                 left = trace.remaining()
-                if (left is not None and pause > left - 1) or (max_wait is not None and pause > max_wait):
-                    return f"skipped: {host} asks for {wait:.0f}s between requests, too long to wait in this call"
+                late = left is not None and pause > left - 1
+                if late and wait < 2:            # the usual short gap: it is this call that is out of time
+                    return _OUT_OF_TIME
+                if late or (max_wait is not None and pause > max_wait):
+                    return (f"skipped: {host} asks for {wait:.0f}s between requests (robots.txt Crawl-delay), "
+                            f"longer than {'this call has left' if late else 'is worth waiting here'}")
                 time.sleep(pause)
             self._host_last[host] = time.monotonic()
         return ""
 
     # ------------------------------------------------------------ transport
-    def _once(self, url, headers, timeout, data):
+    def _once(self, url, headers, timeout, data, deadline=None):
+        """One request. `timeout` holds for each wait on the socket; `deadline` (monotonic) for the whole
+        response, so a server that sends a byte now and then cannot hold the call for minutes."""
         req = urllib.request.Request(url, data=data, headers=headers)
+        t0 = time.monotonic()
         try:
             try:
                 resp = self._opener.open(req, timeout=timeout)
@@ -313,6 +350,9 @@ class Fetcher:
                 if size > self.cfg.max_bytes:
                     return 0, hdrs, b"", f"response larger than {self.cfg.max_bytes} bytes"
                 chunks.append(chunk)
+                if deadline is not None and time.monotonic() > deadline:
+                    return 0, hdrs, b"", (f"timed out: the response was still arriving after "
+                                          f"{time.monotonic() - t0:.0f}s ({size:,} bytes)")
             body = b"".join(chunks)
             enc = hdrs.get("content-encoding", "").lower()
             try:
@@ -331,6 +371,18 @@ class Fetcher:
         except Exception as e:
             reason = getattr(e, "reason", None)
             return 0, {}, b"", f"{type(e).__name__}: {reason or e}"
+
+    def _host_down(self, url: str) -> str:
+        """Why a host that just refused a connection is not asked again yet ('' when it may be)."""
+        host = urlsplit(url).netloc
+        with self._lock:
+            until, error = self._down.get(host, (0.0, ""))
+            if until and time.monotonic() >= until:
+                self._down.pop(host, None)
+                return ""
+        if not until:
+            return ""
+        return f"{error} (a moment ago, so {host} was not asked again for now)"
 
     def fetch(self, url: str, **kw) -> Response:
         """GET (or POST when data is given) a URL. Never raises: check .ok / .error.
@@ -386,12 +438,20 @@ class Fetcher:
                 left = trace.remaining()
                 if left is not None and left < 0.5:      # the tool call's time limit is used up
                     return Response(url=url, final_url=cur, error=_OUT_OF_TIME)
+                down = self._host_down(cur)
+                if down:
+                    return Response(url=url, final_url=cur, error=down)
                 skipped = self._throttle(cur, delay, max_wait)
                 if skipped:
                     return Response(url=url, final_url=cur, error=skipped)
-                status, hdrs, body, error = self._once(cur, h, timeout if left is None else min(timeout, left), data)
-                transient = status in _RETRY_STATUS or (
-                    status == 0 and not re.search(r"403|407|certificate|larger than|decompress", error, re.I))
+                left = trace.remaining()
+                wait = timeout if left is None else max(min(timeout, left), 0.1)
+                deadline = time.monotonic() + (left if left is not None else max(3 * timeout, 60.0))
+                status, hdrs, body, error = self._once(cur, h, wait, data, deadline)
+                if status == 0 and _UNREACHABLE.search(error):
+                    with self._lock:
+                        self._down[urlsplit(cur).netloc] = (time.monotonic() + _DOWN_FOR, error)
+                transient = status in _RETRY_STATUS or (status == 0 and not _FINAL_ERROR.search(error))
                 if not transient or attempt == tries:
                     break
                 try:

@@ -202,7 +202,7 @@ Environment variables (or the same keys, lower-case, in `~/.config/openresearch/
 | `OPENRESEARCH_RESPECT_ROBOTS` | `1` | Obey `robots.txt` |
 | `OPENRESEARCH_ALLOW_PRIVATE` | `0` | Allow `localhost` and private-network URLs (needed to crawl a site on your own machine or LAN) |
 | `OPENRESEARCH_MIN_DELAY` | `0.3` | Seconds between requests to one host |
-| `OPENRESEARCH_WAYBACK_FALLBACK` | `1` | Use the Internet Archive when a page is blocked or gone |
+| `OPENRESEARCH_WAYBACK_FALLBACK` | `1` | Use the Internet Archive when a page is blocked, gone or does not answer |
 | `OPENRESEARCH_RENDER` | `ask` | `ask` (only with `render: true`), `auto` (also empty pages), `always` or `never` (also turns `browse` off) |
 | `OPENRESEARCH_RENDER_CONCURRENCY` | `1` | Browsers open at once (each needs a few hundred MB) |
 | `OPENRESEARCH_BROWSER_BLOCK_TRACKERS` | `1` | The browser drops requests to ad and tracking networks |
@@ -351,7 +351,11 @@ it runs on, and then to read pages as a person would see them:
   the button can be found, and never "accept".
 - **It hands nothing over.** `browse` will not type into password, email, phone, payment, address or
   other personal-detail fields, or into sign-in forms. A form that would POST to a new page is
-  stopped, and the controls it lists leave out the fields it refuses. Type search terms only.
+  stopped, and the controls it lists leave out the fields it refuses. Type search terms only. The one
+  exception is a postback on the same site: ASP.NET and JSF sites (many government portals among them)
+  page through tables, switch tabs and run their own search by posting the page's state back to
+  themselves, and `browse` follows that, unless a step typed into a message box, so it never sends a
+  comment or a contact message.
 - **The usual guards still apply.** Every request the page makes, including its scripts' requests and
   WebSockets, passes the private-network guard. Content that arrives from a private address after a
   redirect is thrown away. Pages, including ones reached by a click, open only where `robots.txt`
@@ -376,7 +380,11 @@ the browser off.
 ## How it behaves
 
 - **Polite by default.** Plain requests send an honest User-Agent; `robots.txt` and `Crawl-delay` are
-  respected, with per-host rate limiting and retries with backoff on 429/5xx.
+  respected, with per-host rate limiting and retries with backoff on 429/5xx. `robots.txt` is read once
+  per site, even when many of its pages are asked for at once.
+- **No time thrown away.** A request that timed out is not repeated in the same call. A site that
+  refuses connections is left alone for 90 seconds instead of being asked again and again. A response
+  stops at the call's time limit, however slowly the server sends it.
 - **Private by default.** The browser keeps nothing between calls, reveals nothing about the machine,
   blocks trackers and rejects cookie banners ([Private browser](#private-browser)).
 - **Safe to point an agent at.** Only `http`/`https`; private, loopback and link-local addresses

@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 # Why a page could not be read, from its error text. Order matters: the first match wins.
 _CAUSES = (
-    ("time limit", r"time limit|skipped: .*asks for"),
+    ("time limit", r"time limit|skipped: .*asks for|time ran short|too little of this call's time"),
     ("bot check", r"browser check|captcha|challenge"),
     ("rate limited", r"HTTP 429|rate limit"),
     ("forbidden", r"HTTP 40[13]\b|login required"),

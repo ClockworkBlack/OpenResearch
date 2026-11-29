@@ -267,8 +267,13 @@ def serve_http(host: str = "127.0.0.1", port: int = 8765, token: str = "", serve
                 return self._send(202)
             self._send(200, json.dumps(resp, ensure_ascii=False).encode("utf-8"))
 
+    class Quiet(ThreadingHTTPServer):
+        def handle_error(self, request, client_address):
+            if not isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):   # a client hanging up is normal
+                super().handle_error(request, client_address)
+
     if host in ("0.0.0.0", "::", "") and socket.has_ipv6:
-        class DualStack(ThreadingHTTPServer):
+        class DualStack(Quiet):
             address_family = socket.AF_INET6
 
             def server_bind(self):
@@ -281,4 +286,4 @@ def serve_http(host: str = "127.0.0.1", port: int = 8765, token: str = "", serve
             return DualStack(("::", port), Handler)   # IPv6 and IPv4: port forwarders may use either
         except OSError:
             pass
-    return ThreadingHTTPServer((host, port), Handler)
+    return Quiet((host, port), Handler)
