@@ -151,6 +151,13 @@ GRID = """<html><head><title>Meeting archive</title></head><body><main><h1>Meeti
 <script>function __doPostBack(t, a) { const f = document.getElementById('aspnetForm');
   f.__EVENTTARGET.value = t; f.__EVENTARGUMENT.value = a; f.submit(); }</script></main></body></html>"""
 
+# A Drupal-style search box: the form posts the terms, and the site answers with a redirect to results.
+FIND_POST = """<html><head><title>Search the library</title></head><body><main><h1>Search the library</h1>
+<p>Search every report in the widget library; the form posts your terms and shows the results page.</p>
+<form action="/find-post" method="post" id="ga-search-box-form"><input type="text" name="query" placeholder="Enter your keywords">
+<input type="hidden" name="form_build_id" value="form-abc"><input type="hidden" name="form_id" value="ga_search_box_form">
+<button>Search</button></form></main></body></html>"""
+
 GRID_PAGE_2 = """<html><head><title>Meeting archive</title></head><body><main><h1>Meeting archive, page 2</h1>
 <p>Older council meetings, with their agendas and minutes.</p>
 <table><tr><th>Date</th><th>Meeting</th></tr><tr><td>12 January 2026</td><td>Regular session, page two</td></tr></table>
@@ -232,6 +239,14 @@ class Site:
                 except ValueError:                # a form post: recorded, so a test can say none arrived
                     body = raw.decode("utf-8", "replace")
                 site.posts.append((self.path, self.headers.get("Authorization", ""), body))
+                if self.path.split("?")[0] == "/find-post":    # the search form: on to the results
+                    from urllib.parse import parse_qs, quote
+                    q = (parse_qs(body).get("query") or [""])[0] if isinstance(body, str) else ""
+                    self.send_response(303)
+                    self.send_header("Location", "/find/results?q=" + quote(q))
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 if self.path.split("?")[0] == "/grid":     # an ASP.NET postback
                     from urllib.parse import parse_qs
                     form = parse_qs(body) if isinstance(body, str) else {}
@@ -269,7 +284,7 @@ class Site:
                 pages.update({"/consent": CONSENT, "/more": MORE, "/more/items": MORE_ITEMS, "/scroll": SCROLL,
                               "/find": FIND, "/probe": PROBE,
                               "/leaky": LEAKY.replace("PORT", str(self.server.server_port)),
-                              "/grid": GRID.replace("PORT", str(self.server.server_port))})
+                              "/grid": GRID.replace("PORT", str(self.server.server_port)), "/find-post": FIND_POST})
                 if path in pages:
                     return self._send(200, pages[path])
                 if path == "/find/results":
@@ -280,6 +295,11 @@ class Site:
                                            f"<h1>Results for {q}</h1><p>Three reports mention {q}: the 2019 survey, "
                                            f"the 2023 review and the 2026 forecast, each with a chapter on it.</p>"
                                            f"</main></body></html>")
+                if path == "/walled":             # Imperva's wall says "200 OK"; its message is in a frame
+                    return self._send(200, '<html><head><script src="/_Incapsula_Resource?SWJIYLWA=719d"></script>'
+                                      '</head><body><iframe id="main-iframe" src="/_Incapsula_Resource?SWUDNSAI=31&amp;'
+                                      'xinfo=x">Request unsuccessful. Incapsula incident ID: 5340001502</iframe>'
+                                      '</body></html>')
                 if path == "/redirect":
                     return self._send(302, "", extra={"Location": "/article"})
                 if path == "/flaky":

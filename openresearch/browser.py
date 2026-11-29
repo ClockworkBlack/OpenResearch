@@ -20,9 +20,11 @@ machine using it, and then to read the page as a person would see it:
   redirect is discarded. Pages open only where robots.txt allows.
 - It reads and hands nothing over. It will not type into password, email, phone, payment or other
   personal-detail fields, or into sign-in forms, and a form that would POST to a new page is stopped.
-  The one exception is a postback: ASP.NET and JSF sites page through tables, switch tabs and run
-  their own search by posting the page's state back to the same site. Those are followed, unless a
-  step typed into a message box (a comment or contact field), so a message is never sent.
+  Two exceptions, both on the same site: a postback (ASP.NET and JSF sites page through tables,
+  switch tabs and run their search by posting the page's state back to themselves), and a search
+  form that posts the search terms a step typed into its search box (Drupal sites, georgia.gov among
+  them, search that way). Neither is followed once a step typed into a message box (a comment or
+  contact field), so a message is never sent.
 
 It does not solve CAPTCHAs or bot checks, or hide that it is automated (`navigator.webdriver` stays
 true). A site that refuses automated readers is reported as such.
@@ -37,7 +39,7 @@ import threading
 import time
 from collections import Counter
 from dataclasses import dataclass, field
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import trace
 
@@ -201,7 +203,8 @@ _FIELD_INFO = """(el) => {
   const label = (el.labels && el.labels[0] ? el.labels[0].innerText : '') || el.getAttribute('aria-label') || '';
   return {type: (el.getAttribute('type') || el.tagName || '').toLowerCase(), autocomplete: el.getAttribute('autocomplete') || '',
           name: el.getAttribute('name') || '', id: el.id || '', label: label, placeholder: el.getAttribute('placeholder') || '',
-          signin: !!(form && form.querySelector('input[type=password]'))};
+          signin: !!(form && form.querySelector('input[type=password]')), role: el.getAttribute('role') || '',
+          in_search: !!(el.closest && el.closest('[role=search], form[action*=search i], form[id*=search i], form[class*=search i]'))};
 }"""
 
 # Buttons, fields and dropdowns the page shows, for the caller's next step.
@@ -296,6 +299,26 @@ _SEARCHY = re.compile(r"\b(?:search|find|query|q|keywords?|look ?up|filter)\b")
 def is_postback(body: str) -> bool:
     """A form post that carries an ASP.NET or JSF page's view state back to it."""
     return bool(_POSTBACK.search(body or ""))
+
+
+def carries(body: str, terms: str) -> bool:
+    """The post sends these search terms as one of its fields (form-encoded or multipart)."""
+    if not terms or not body:
+        return False
+    try:
+        if terms in (v for vs in parse_qs(body, keep_blank_values=True).values() for v in vs):
+            return True
+    except Exception:
+        pass
+    return f"\r\n\r\n{terms}\r\n" in body
+
+
+def search_field(info: dict) -> bool:
+    """A site's own search box: typed search terms may be posted to the site."""
+    words = " ".join(str(info.get(k) or "") for k in ("name", "id", "label", "placeholder"))
+    words = re.sub(r"[\W_]+", " ", re.sub(r"([a-z])([A-Z])", r"\1 \2", words)).lower()
+    return (str(info.get("type") or "").lower() == "search" or info.get("role") == "searchbox"
+            or bool(info.get("in_search")) or bool(_SEARCHY.search(words)))
 
 
 def message_field(info: dict) -> bool:
@@ -456,6 +479,7 @@ class _Guard:
         self.site = ""                     # the page being read: its own requests are never "trackers"
         self.allow_post_until = 0.0        # a cookie banner's "reject" may post a form
         self.wrote = False                 # a step typed into a message box: no postback is followed after it
+        self.searched = ""                 # what a step typed into a search box: a post that sends it is a search
         self.postbacks = 0
         self.stopped = Counter()
         self.robots: list = []             # page addresses robots.txt does not allow
@@ -485,7 +509,8 @@ class _Guard:
         if top and navigation:
             posted = False
             if method not in ("GET", "HEAD") and time.monotonic() > self.allow_post_until:
-                if self.wrote or not is_postback(body) or _site(urlsplit(url).hostname) != self.site:
+                if (self.wrote or _site(urlsplit(url).hostname) != self.site
+                        or not (is_postback(body) or carries(body, self.searched))):
                     return "form"
                 posted = True
             if self.f.cfg.respect_robots and not self.f.allowed(url):
@@ -619,6 +644,15 @@ def _quiet(page, guard: _Guard, seconds: float):
         calm = calm + 1 if not guard.inflight else 0
 
 
+def _walled(page) -> bool:
+    """A bot wall whose message is in a frame or a script, so the page's own text says nothing."""
+    from .fetch import BLOCK_PAGE
+    try:
+        return bool(BLOCK_PAGE.search(page.content()[:50000]))
+    except Exception:
+        return False
+
+
 def _text_length(page) -> int:
     try:
         return page.evaluate(_TEXT_LENGTH)
@@ -700,6 +734,7 @@ def _type(page, guard, step):
         return False, f"refused: {why} (browse never signs in or types personal details)"
     if message_field(info):                # typing is fine; sending it to the site is not
         guard.wrote = True
+    guard.searched = step["type"] if search_field(info) and not guard.wrote else ""
     el.fill(step["type"], timeout=_ms(trace.clamp(5, 1)))
     if step.get("submit", True):
         el.press("Enter", timeout=_ms(trace.clamp(5, 1)))
@@ -885,7 +920,7 @@ def _run(f, browser, guard: _Guard, v: Visit, url: str, actions: list, want_cont
             title, length, sample = page.evaluate(_SUMMARY)
         except Exception:
             title, length, sample = "", 0, ""
-        if length < 1500 and _CHALLENGE.search(f"{title} {sample}"):
+        if length < 1500 and (_CHALLENGE.search(f"{title} {sample}") or _walled(page)):
             v.error = BOT_CHECK
             return
     guard.close_popups()

@@ -152,9 +152,9 @@ For a table built by JavaScript, add `render: true`.
 `{"wait": "Results"}` for slow content. The reply lists each step's outcome and the page's buttons,
 fields and dropdowns, so the next call can pick up from there; each call starts from a fresh, empty
 browser. Type search terms only: personal-detail and sign-in fields are refused, and forms that post
-data are stopped, except the postbacks that ASP.NET and JSF sites (many government and court portals)
-use for "Next", tabs, dropdowns and their own search. Many sites' robots.txt disallow their search
-pages; the step then says so.
+data are stopped, except on the same site the postbacks that ASP.NET and JSF sites (many government and
+court portals) use for "Next", tabs and dropdowns, and search forms that post the terms you typed (as
+georgia.gov's do). Many sites' robots.txt disallow their search pages; the step then says so.
 """
 
 TROUBLESHOOTING = """\

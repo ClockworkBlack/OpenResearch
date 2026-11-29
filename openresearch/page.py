@@ -329,15 +329,16 @@ def _read(f: Fetcher, url: str, *, query: str = "", max_tokens: int = 6000, offs
             if len(rendered.get("markdown", "")) > len(data.get("markdown", "")):
                 data, page.via = rendered, "rendered"
     retry = "robots.txt" not in r.error and "private-network" not in r.error
+    walled = "browser check" in r.error           # also a bot wall served as "200 OK"
     # Refused a plain request (some sites turn away anything that is not a browser): when asked to
     # render, see whether a browser is let in, before falling back to an archived copy.
-    if not r.ok and render == "always" and r.status in _BROWSER_MAY_HELP and retry:
+    if not r.ok and render == "always" and (r.status in _BROWSER_MAY_HELP or walled) and retry:
         where = r.final_url or r.url
         html, page.rendered_at, rendered_once, browser_why = _rendered(f, where, max_age)
         got = extract_html(html, where, mode, links, images) if html else {}
         if got.get("markdown", "").strip() and not got.get("empty"):
             data, page.via, page.status, page.content_type = got, "rendered", 200, "text/html"
-    gone = r.status in _BLOCKED or (r.status == 0 and bool(_UNANSWERED.search(r.error)))
+    gone = r.status in _BLOCKED or walled or (r.status == 0 and bool(_UNANSWERED.search(r.error)))
     if data is None and fallback and gone and retry and trace.remaining(99) > 6:
         wr, ts = _wayback(f, url)
         if wr is not None:
@@ -417,8 +418,8 @@ def rendered_html(f: Fetcher, url: str, max_age: int | None = None) -> tuple:
     err = _browser_refusal(f, url)
     if err:
         return "", url, err
-    html, _, _ = _rendered(f, url, max_age)
-    return (html, url, "") if html else ("", url, "the browser could not open it (the log says why)")
+    html, _, _, why = _rendered(f, url, max_age)
+    return (html, url, "") if html else ("", url, f"the browser could not open it ({why or 'the log says why'})")
 
 
 def browse(f: Fetcher, url: str, actions: list | None = None, **kw) -> Page:

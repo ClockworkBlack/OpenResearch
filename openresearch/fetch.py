@@ -74,12 +74,19 @@ _CHALLENGE = re.compile(rb"just a moment\.\.\.|attention required|verify(?:ing)?
                         rb"captcha|unusual traffic|access denied|are you a robot|enable javascript and cookies", re.I)
 
 
+# What a bot wall leaves in a page's HTML when its message sits in a frame or a script (Imperva/Incapsula,
+# DataDome, PerimeterX, Cloudflare's challenge page), where the page's own text says nothing.
+BLOCK_PAGE = re.compile(r"Incapsula incident ID|_Incapsula_Resource\?SWUDNSAI|captcha-delivery\.com|"
+                        r"px-captcha|window\._cf_chl_opt|cf-chl-widget|challenges\.cloudflare\.com/turnstile", re.I)
+
+
 def _block_reason(status: int, headers: dict, body: bytes) -> str:
     """Say why a page was refused, so the caller can stop retrying and pick another source."""
     if status == 429:
         return " (rate limited by the site)"
     if status in (401, 403, 503):
-        if headers.get("cf-mitigated") == "challenge" or _CHALLENGE.search(body[:4000]):
+        if (headers.get("cf-mitigated") == "challenge" or _CHALLENGE.search(body[:4000])
+                or BLOCK_PAGE.search(body[:50000].decode("latin-1"))):
             return " (the site blocks automated readers with a browser check)"
         if status == 401:
             return " (login required)"
@@ -275,7 +282,7 @@ class Fetcher:
                 rp.parse(r.text.splitlines())
             with self._lock:
                 self._robots[origin] = rp
-                if r.status == 0 or r.status >= 500:   # unreadable for now: read it again in a while
+                if r.status == 0 or r.status >= 500 or "browser check" in r.error:   # unreadable for now
                     self._robots_until[origin] = time.monotonic() + 600
                 else:
                     self._robots_until.pop(origin, None)
@@ -481,9 +488,11 @@ class Fetcher:
             return cached
         r = Response(url=url, final_url=cur, status=status, headers=hdrs, body=body, error=error,
                      fetched_at=time.time())
-        if status == 200 and not error:
+        if status == 200 and not error and len(body) < 300_000 and BLOCK_PAGE.search(body[:50000].decode("latin-1")):
+            r.error = "HTTP 200" + _block_reason(403, {}, body)  # a bot wall that says "OK": not kept, not a page
+        if status == 200 and not r.error:
             self.cache.put(key, r)
-        elif not error:
+        elif not r.error:
             r.error = f"HTTP {status}" + _block_reason(status, hdrs, body)
         return r
 

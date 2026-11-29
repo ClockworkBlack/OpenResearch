@@ -432,6 +432,10 @@ class TestFetch(Base):
         self.assertEqual((slow.via, slow.ok), ("wayback", True))
 
     def test_blocked_pages_say_why_and_fail_fast(self):
+        for _ in range(2):                                               # a wall is never kept as the page
+            p = read(self.f, self.base + "/walled")
+            self.assertEqual(p.error, "HTTP 200 (the site blocks automated readers with a browser check)")
+        self.assertEqual(self.site.hits["/walled"], 2)
         p = read(self.f, self.base + "/challenge")
         self.assertIn("HTTP 403", p.error)
         self.assertIn("browser check", p.error)
@@ -498,9 +502,17 @@ class TestBrowserOffline(Base):
         self.assertEqual(g.verdict(page, "document", True, True, "POST", body=state), "")
         self.assertEqual(g.verdict(page, "document", True, True, "POST", body="topic=widgets"), "form")
         self.assertEqual(g.verdict("http://localhost:9/grid", "document", True, True, "POST", body=state), "form")
+        g.searched = "heat pumps"                                        # after typing into a search box
+        search = "query=heat+pumps&form_build_id=form-abc&form_id=ga_search_box_form"
+        self.assertEqual(g.verdict(page, "document", True, True, "POST", body=search), "")
+        self.assertEqual(g.verdict(page, "document", True, True, "POST", body="query=other&x=1"), "form")
         g.wrote = True                                                   # after typing into a message box
         self.assertEqual(g.verdict(page, "document", True, True, "POST", body=state), "form")
-        self.assertEqual(g.postbacks, 1)
+        self.assertEqual(g.verdict(page, "document", True, True, "POST", body=search), "form")
+        self.assertEqual(g.postbacks, 2)
+        self.assertTrue(B.search_field({"type": "text", "name": "query"}))
+        self.assertTrue(B.search_field({"type": "text", "name": "keys", "in_search": True}))
+        self.assertFalse(B.search_field({"type": "text", "name": "topic", "label": "Newsletter topic"}))
 
     def test_trackers_and_a_plain_browser_identity(self):
         from openresearch.browser import client_hints, is_tracker, plain_user_agent
@@ -535,6 +547,20 @@ class TestBrowserOffline(Base):
             self.assertEqual(opened.call_count, 3)                       # refused before a browser starts
         self.f.cfg.render = "never"
         self.assertIn("switched off", call(self.f, "browse", {"url": self.base + "/more"}))
+
+    def test_extract_from_a_rendered_page(self):
+        import openresearch.page as P
+        shell = "<html><body><main><h1>Agendas</h1><a href='/a.pdf'>View Agenda</a><a href='/m.pdf'>View Minutes</a></main></body></html>"
+        self.f.cfg.render = "ask"
+        with mock.patch.object(P, "_render_js", return_value=(shell, "")), \
+                mock.patch.object(P, "browser_available", return_value=True):
+            out = json.loads(call(self.f, "extract", {"url": self.base + "/spa", "render": True, "selectors": {
+                "minutes": {"selector": "a:contains('View Minutes')::attr(href)", "all": True}}}).split("\n[call ")[0])
+        self.assertEqual(out["data"]["minutes"], [self.base + "/m.pdf"])
+        with mock.patch.object(P, "_render_js", return_value=(None, "skipped: the browser was busy")), \
+                mock.patch.object(P, "browser_available", return_value=True), self.assertRaises(ValueError) as e:
+            call(self.f, "extract", {"url": self.base + "/spa", "render": True, "fresh": True})
+        self.assertIn("the browser could not open it (skipped: the browser was busy)", str(e.exception))
 
     def test_a_refused_page_is_tried_in_a_browser_when_asked(self):
         import openresearch.page as P
@@ -623,6 +649,8 @@ class TestBrowser(Base):
     def test_site_search_and_what_it_will_not_type(self):
         text = self.browse("/find", {"type": "damping"})
         self.assertIn("Results for damping", text)
+        text = self.browse("/find-post", {"type": "heat pumps"})          # a search form that posts its terms
+        self.assertIn("Results for heat pumps", text)
         text = self.browse("/find", {"type": "me", "into": "Account"})
         self.assertIn("refused: it is part of a sign-in form", text)
         self.assertNotIn('"Account"', text.split("Controls on this page")[1])   # refused fields are not offered

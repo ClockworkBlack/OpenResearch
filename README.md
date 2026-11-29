@@ -351,11 +351,12 @@ it runs on, and then to read pages as a person would see them:
   the button can be found, and never "accept".
 - **It hands nothing over.** `browse` will not type into password, email, phone, payment, address or
   other personal-detail fields, or into sign-in forms. A form that would POST to a new page is
-  stopped, and the controls it lists leave out the fields it refuses. Type search terms only. The one
-  exception is a postback on the same site: ASP.NET and JSF sites (many government portals among them)
-  page through tables, switch tabs and run their own search by posting the page's state back to
-  themselves, and `browse` follows that, unless a step typed into a message box, so it never sends a
-  comment or a contact message.
+  stopped, and the controls it lists leave out the fields it refuses. Type search terms only. Two
+  exceptions, both on the same site: a postback (ASP.NET and JSF sites, many government portals among
+  them, page through tables, switch tabs and search by posting the page's state back to themselves),
+  and a search form that posts the terms a step typed into its search box (as Drupal sites such as
+  georgia.gov do). Neither is followed once a step has typed into a message box, so `browse` never
+  sends a comment or a contact message.
 - **The usual guards still apply.** Every request the page makes, including its scripts' requests and
   WebSockets, passes the private-network guard. Content that arrives from a private address after a
   redirect is thrown away. Pages, including ones reached by a click, open only where `robots.txt`
