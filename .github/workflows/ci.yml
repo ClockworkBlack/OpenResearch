@@ -13,3 +13,12 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: python -m unittest discover -s tests -v   # standard library only
       - run: pip install pypdf && python -m unittest discover -s tests
+  browser:          # the private browser against the local test site (the tests stay offline)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "playwright==1.63.0" && python -m playwright install --with-deps --only-shell chromium
+      - run: python -m unittest -v tests.test_openresearch.TestBrowser tests.test_openresearch.TestBrowserOffline

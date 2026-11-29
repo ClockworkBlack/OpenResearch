@@ -13,6 +13,24 @@ from .fetch import Fetcher
 from .tools import call
 
 
+class _Step(argparse.Action):
+    """`browse` steps in the order given; --into and --no-submit amend the --type or --select before them."""
+
+    def __call__(self, parser, ns, value, option=None):
+        steps = list(getattr(ns, self.dest, None) or [])
+        verb = (option or "").lstrip("-")
+        if verb in ("into", "no-submit"):
+            if not steps or not ({"type", "select"} & set(steps[-1])):
+                parser.error(f"{option} must follow --type or --select")
+            if verb == "into":
+                steps[-1]["into"] = value
+            elif "type" in steps[-1]:
+                steps[-1]["submit"] = False
+        else:
+            steps.append({verb: value})
+        setattr(ns, self.dest, steps)
+
+
 def _csv(s):
     return [x.strip() for x in s.split(",") if x.strip()] if s else None
 
@@ -22,7 +40,7 @@ def _doctor(f: Fetcher) -> int:
     from .page import read
     from .search import ENGINES
     print(f"OpenResearch {VERSION} | cache: {f.cfg.cache_dir} {f.cache.stats()}")
-    for mod, why in (("ddgs", "more search backends"), ("pypdf", "PDF text"), ("playwright", "JavaScript pages"),
+    for mod, why in (("ddgs", "more search backends"), ("pypdf", "PDF text"), ("playwright", "browse, render"),
                      ("brotli", "brotli compression")):
         try:
             __import__(mod)
@@ -82,6 +100,22 @@ def main(argv=None) -> int:
     p.add_argument("--mode", default="main", choices=["main", "full"])
     p.add_argument("--links", default="inline", choices=["inline", "none"])
     p.add_argument("--render", action="store_true", help="load in a headless browser first (needs Playwright)")
+
+    p = sub.add_parser("browse", help="open a page in a private browser, act on it, then read it",
+                       description="Steps run in the order given, e.g. --type 'heat pumps' --click 'Next' --scroll 3")
+    p.add_argument("url")
+    p.add_argument("--click", action=_Step, dest="actions", metavar="TEXT", help="click a button, link or tab by its text")
+    p.add_argument("--type", action=_Step, dest="actions", metavar="TEXT",
+                   help="type search terms into the page's search box, then press Enter")
+    p.add_argument("--into", action=_Step, dest="actions", metavar="FIELD", help="the field for the --type or --select before")
+    p.add_argument("--no-submit", action=_Step, dest="actions", nargs=0, help="do not press Enter after that --type")
+    p.add_argument("--select", action=_Step, dest="actions", metavar="OPTION", help="choose an option (with --into)")
+    p.add_argument("--scroll", action=_Step, dest="actions", metavar="SCREENS", type=int, help="scroll down this far")
+    p.add_argument("--wait", action=_Step, dest="actions", metavar="TEXT|SECONDS", help="wait for text or seconds")
+    p.add_argument("--query", default="", help="keep only passages relevant to this")
+    p.add_argument("--max-tokens", type=int, default=6000)
+    p.add_argument("--mode", default="main", choices=["main", "full"])
+    p.add_argument("--fresh", action="store_true", help="open anew instead of reusing a visit from the last 6 hours")
 
     p = sub.add_parser("crawl", help="crawl a site")
     p.add_argument("url")

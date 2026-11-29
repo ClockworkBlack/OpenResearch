@@ -98,6 +98,8 @@ def summarize(entry: dict) -> dict:
         "failed_domains": sorted({_domain(e["url"]) for e in pages if e.get("error")}),
         "failed_sites": [{"domain": _domain(e["url"]), "why": cause(e["error"])} for e in pages if e.get("error")][:20],
         "rendered": sum(1 for e in events if e["kind"] == "render"),
+        "browser_visits": sum(1 for e in events if e["kind"] == "browser"),
+        "trackers_blocked": sum(e.get("stopped_tracker") or 0 for e in events if e["kind"] == "browser"),
         "archived_copies": sum(1 for e in pages if e.get("via") == "wayback"),
         "result_tokens": round((entry.get("result_chars") or 0) / 4),
     }

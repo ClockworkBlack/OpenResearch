@@ -2,10 +2,10 @@
 from .config import VERSION as __version__, Config
 from .crawl import crawl, map_site
 from .fetch import Fetcher
-from .page import Page, read, read_many
+from .page import Page, browse, read, read_many
 from .research import research
 from .search import search
 from .structured import extract
 
-__all__ = ["Config", "Fetcher", "Page", "read", "read_many", "search", "research", "crawl", "map_site",
+__all__ = ["Config", "Fetcher", "Page", "browse", "read", "read_many", "search", "research", "crawl", "map_site",
            "extract", "__version__"]

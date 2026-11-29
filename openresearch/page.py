@@ -6,7 +6,6 @@ import json
 import re
 import shutil
 import subprocess
-import threading
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -15,12 +14,13 @@ from urllib.parse import quote, urlsplit
 
 from .extract import extract_html
 from . import trace
-from .fetch import Fetcher, Response
+from .fetch import Fetcher, Response, normalize_url
 from .rank import est_tokens, focus, truncate
 
 _OUT_OF_TIME = "skipped: this call's time limit was reached first"
 _RENDER_TTL = 6 * 3600                # a rendered page is remembered this long: asking again is instant
 _BLOCKED = frozenset((401, 403, 404, 406, 410, 429, 451, 500, 502, 503, 504))
+_BROWSER_MAY_HELP = frozenset((403, 406, 503))   # refusals a real browser sometimes gets past
 _JS_HINT = re.compile(r'id=["\'](?:root|app|__next|__nuxt)["\']|ng-app|enable javascript|requires javascript|'
                       r'__NEXT_DATA__|data-reactroot', re.I)
 
@@ -48,6 +48,8 @@ class Page:
     matched: bool = True         # False if a focus query matched nothing
     links: list = field(default_factory=list)
     fetched_at: float = 0.0
+    steps: list = field(default_factory=list)      # browse: what each action did
+    controls: list = field(default_factory=list)   # browse: buttons, fields and dropdowns on the page
 
     @property
     def ok(self) -> bool:
@@ -68,9 +70,10 @@ class Page:
             meta.append(f"by {self.author}")
         if self.via == "wayback":
             meta.append(f"Internet Archive copy from {self.snapshot[:8]} (live page unavailable)")
-        elif self.via == "rendered":
+        elif self.via in ("rendered", "browser"):
             age = int((time.time() - self.rendered_at) / 60) if self.rendered_at else 0
-            meta.append("JavaScript-rendered" + (f", saved copy from {age} min ago" if age >= 1 else ""))
+            meta.append(("JavaScript-rendered" if self.via == "rendered" else "opened in a private browser")
+                        + (f", saved copy from {age} min ago" if age >= 1 else ""))
         elif self.via == "cache":
             meta.append(f"cached {int((time.time() - self.fetched_at) / 60)} min ago")
         meta.append(f"~{est_tokens(self.markdown)} tokens total")
@@ -79,13 +82,17 @@ class Page:
 
     def render(self) -> str:
         """Markdown block for an LLM: short provenance header, then content."""
+        steps = ["Steps: " + " | ".join(self.steps)] if self.steps else []
         if not self.ok:
-            return f"# {self.url}\nERROR: {self.error or 'no readable content'}"
-        out = [self.header(), "", self.content]
+            return "\n".join([f"# {self.url}", f"ERROR: {self.error or 'no readable content'}"] + steps)
+        out = [self.header()] + steps + ["", self.content]
         if not self.matched:
             out.append("\n[No passage matched the focus query; showing the start of the page.]")
         if self.next_offset is not None:
             out.append(f"\n[Truncated. Continue with offset={self.next_offset}, or pass a query to pull only the relevant passages.]")
+        if self.controls:
+            from .browser import format_controls
+            out.append("\n" + format_controls(self.controls))
         return "\n".join(out)
 
     def as_dict(self) -> dict:
@@ -93,6 +100,10 @@ class Page:
             "url", "final_url", "status", "error", "title", "description", "author", "published", "modified",
             "site", "lang", "content_type", "via", "snapshot", "content", "next_offset")}
         d["tokens_total"] = est_tokens(self.markdown)
+        if self.steps:
+            d["steps"] = list(self.steps)
+        if self.controls:
+            d["controls"] = [list(c) for c in self.controls]
         return d
 
 
@@ -233,123 +244,38 @@ def _wayback(f: Fetcher, url: str):
     return (r, ts) if r.ok else (None, "")
 
 
-# Copies open shadow-DOM content (web components, as on MSN) into the page so the snapshot includes it;
-# page.content() alone leaves it out.
-_FLATTEN_SHADOW = """() => {
-  const flatten = (root) => {
-    root.querySelectorAll('*').forEach((el) => {
-      if (el.shadowRoot) {
-        flatten(el.shadowRoot);
-        const holder = document.createElement('div');
-        holder.setAttribute('data-shadow-root', '');
-        holder.innerHTML = el.shadowRoot.innerHTML;
-        el.appendChild(holder);
-      }
-    });
-  };
-  flatten(document);
-  return '<!doctype html>' + document.documentElement.outerHTML;
-}"""
-# How much text the page shows, shadow DOM included: used to wait until a page has finished filling in.
-_TEXT_LENGTH = """() => {
-  let n = 0;
-  const walk = (root) => {
-    root.querySelectorAll('*').forEach((el) => { if (el.shadowRoot) { n += el.shadowRoot.textContent.length; walk(el.shadowRoot); } });
-  };
-  n += (document.body ? document.body.innerText.length : 0);
-  walk(document);
-  return n;
-}"""
-# Chromium settings for a small container: one renderer, a capped JS heap, nothing it does not need.
-_BROWSER_ARGS = ["--disable-dev-shm-usage", "--disable-gpu", "--no-first-run", "--no-zygote",
-                 "--renderer-process-limit=1", "--disable-extensions", "--disable-background-networking",
-                 "--disable-default-apps", "--disable-sync", "--mute-audio", "--js-flags=--max-old-space-size=192"]
-
-_render_slots: dict = {}
-_render_lock = threading.Lock()
-
-
 def browser_available() -> bool:
-    try:
-        import playwright  # type: ignore  # noqa: F401
-        return True
-    except ImportError:
-        return False
+    from .browser import available
+    return available()
 
 
 def _render_js(f: Fetcher, url: str):
-    """Load a page in headless Chromium via Playwright, if it is installed. Returns HTML or None, and
-    records why in the call log when it fails. Only `render_concurrency` browsers run at once: each
-    takes a few hundred MB, and a small host runs out of memory long before it runs out of CPU."""
-    try:
-        from playwright.sync_api import sync_playwright  # type: ignore
-    except ImportError:
-        trace.event("render", url=url, error="Playwright is not installed")
-        return None
-    import os
-    with _render_lock:
-        slots = _render_slots.setdefault(max(1, f.cfg.render_concurrency),
-                                         threading.BoundedSemaphore(max(1, f.cfg.render_concurrency)))
-    if not slots.acquire(timeout=max(trace.remaining(30) - 8, 0.1)):
-        trace.event("render", url=url, error="skipped: another page was being rendered and time ran short")
-        return None
-    proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
-    try:
-        with sync_playwright() as p:
-            # containers give Chromium a tiny /dev/shm; without this flag it crashes on big pages
-            kw = {"headless": True, "args": list(_BROWSER_ARGS)}
-            if proxy:
-                kw["proxy"] = {"server": proxy, "bypass": os.environ.get("NO_PROXY", "")}
-            try:
-                browser = p.chromium.launch(**kw)
-            except Exception:
-                browser = p.chromium.launch(channel="chrome", **kw)
-            try:
-                ctx = browser.new_context(user_agent=f.cfg.user_agent)
-                page = ctx.new_page()
+    """HTML of the page after its scripts ran, from a private headless browser (see browser.py), or
+    None, with the reason in the call log. Only `render_concurrency` browsers run at once."""
+    from .browser import render
+    return render(f, url)
 
-                def gate(route):
-                    req = route.request
-                    if req.resource_type in ("image", "media", "font", "stylesheet") or f.check_url(req.url):
-                        return route.abort()
-                    return route.continue_()
 
-                page.route("**/*", gate)
-                page.goto(url, wait_until="domcontentloaded", timeout=int(trace.clamp(f.cfg.timeout, 2) * 1000))
-                try:
-                    page.wait_for_load_state("networkidle", timeout=int(trace.clamp(6, 1) * 1000))
-                except Exception:
-                    pass
-                # On a slow host, scripts keep filling the page in after the network goes quiet: wait
-                # until the amount of text stops growing (at most ~10s, and within the call's time limit).
-                settle_until = time.monotonic() + trace.clamp(10, 1)
-                last, steady = -1, 0
-                while time.monotonic() < settle_until:
-                    try:
-                        n = page.evaluate(_TEXT_LENGTH)
-                    except Exception:
-                        break
-                    steady = steady + 1 if n == last and n > 500 else 0
-                    if steady >= 2:
-                        break
-                    last = n
-                    page.wait_for_timeout(600)
-                try:
-                    html = page.evaluate(_FLATTEN_SHADOW)
-                except Exception:
-                    html = page.content()
-                try:                                   # let pending request handlers finish quietly
-                    page.unroute_all(behavior="ignoreErrors")
-                except Exception:
-                    pass
-                return html
-            finally:
-                browser.close()
-    except Exception as e:
-        trace.event("render", url=url, error=f"browser failed: {type(e).__name__}: {str(e).splitlines()[0][:200]}")
-        return None
-    finally:
-        slots.release()
+def _rendered(f: Fetcher, url: str, max_age: int | None) -> tuple:
+    """(html or None, rendered_at, opened_browser) for a page as a browser shows it. A render from the
+    last 6 hours is reused unless max_age is 0, so asking again is instant."""
+    key = "rendered:" + url
+    if max_age != 0:
+        saved = f.cache.get(key)
+        if saved is not None and time.time() - saved.fetched_at <= _RENDER_TTL:
+            trace.event("render", url=url, cached=True, chars=len(saved.body))
+            return saved.text, saved.fetched_at, False
+    if trace.remaining(99) <= 10:
+        return None, 0.0, False
+    t0 = time.monotonic()
+    html = _render_js(f, url)
+    if not html:                              # failures are logged by the browser with the reason
+        return None, 0.0, True
+    now = time.time()
+    trace.event("render", url=url, ms=int((time.monotonic() - t0) * 1000), chars=len(html))
+    f.cache.put(key, Response(url=key, final_url=url, status=200, headers={"content-type": "text/html; charset=utf-8"},
+                              body=html.encode("utf-8"), fetched_at=now))
+    return html, now, True
 
 
 # ------------------------------------------------------------------ public
@@ -392,28 +318,23 @@ def _read(f: Fetcher, url: str, *, query: str = "", max_tokens: int = 6000, offs
         thin = len(data.get("markdown", "")) < 400
         is_html = "links" in data
         wanted = render == "always" or (render == "auto" and thin and bool(_JS_HINT.search(r.text)))
-        html, key = None, "rendered:" + (r.final_url or url)
-        if is_html and wanted and max_age != 0:    # rendered before: use that copy, no browser, no wait
-            saved = f.cache.get(key)
-            if saved is not None and time.time() - saved.fetched_at <= _RENDER_TTL:
-                html, page.rendered_at = saved.text, saved.fetched_at
-                trace.event("render", url=url, cached=True, chars=len(html))
-        if is_html and wanted and html is None and trace.remaining(99) > 10:
-            t0 = time.monotonic()
-            html = _render_js(f, r.final_url or url)
-            rendered_once = True
-            if html:                              # failures are logged by _render_js with the reason
-                page.rendered_at = time.time()
-                trace.event("render", url=url, ms=int((time.monotonic() - t0) * 1000), chars=len(html))
-                f.cache.put(key, Response(url=key, final_url=r.final_url or url, status=200,
-                                          headers={"content-type": "text/html; charset=utf-8"},
-                                          body=html.encode("utf-8"), fetched_at=page.rendered_at))
+        html = None
+        if is_html and wanted:                    # rendered in the last 6 hours: that copy, no browser, no wait
+            html, page.rendered_at, rendered_once = _rendered(f, r.final_url or url, max_age)
         if html:                                  # freshly rendered or remembered
             rendered = extract_html(html, r.final_url or url, mode, links, images)
             if len(rendered.get("markdown", "")) > len(data.get("markdown", "")):
                 data, page.via = rendered, "rendered"
-    elif (fallback and r.status in _BLOCKED and "robots.txt" not in r.error and "private-network" not in r.error
-          and trace.remaining(99) > 6):
+    retry = "robots.txt" not in r.error and "private-network" not in r.error
+    # Refused a plain request (some sites turn away anything that is not a browser): when asked to
+    # render, see whether a browser is let in, before falling back to an archived copy.
+    if not r.ok and render == "always" and r.status in _BROWSER_MAY_HELP and retry:
+        where = r.final_url or r.url
+        html, page.rendered_at, rendered_once = _rendered(f, where, max_age)
+        got = extract_html(html, where, mode, links, images) if html else {}
+        if got.get("markdown", "").strip() and not got.get("empty"):
+            data, page.via, page.status, page.content_type = got, "rendered", 200, "text/html"
+    if data is None and fallback and r.status in _BLOCKED and retry and trace.remaining(99) > 6:
         wr, ts = _wayback(f, url)
         if wr is not None:
             data = _convert(wr, mode, links, images)
@@ -423,15 +344,13 @@ def _read(f: Fetcher, url: str, *, query: str = "", max_tokens: int = 6000, offs
             else:
                 data = None
     if data is None:
-        page.error = r.error or f"HTTP {r.status}"
+        page.error = (r.error or f"HTTP {r.status}") + ("; a browser could not open it either (the log says why)"
+                                                         if rendered_once else "")
         return page
     if data.get("error"):
         page.error = data["error"]
         return page
-    for k in ("title", "description", "author", "published", "modified", "site", "lang", "links"):
-        if data.get(k):
-            setattr(page, k, data[k])
-    page.markdown = data.get("markdown", "")
+    _fill(page, data)
     if not page.markdown.strip() or data.get("empty"):
         page.markdown = ""
         js = _JS_HINT.search(r.text)
@@ -448,11 +367,117 @@ def _read(f: Fetcher, url: str, *, query: str = "", max_tokens: int = 6000, offs
             why = ""
         page.error = "page has no readable text" + why
         return page
+    return _slice(page, query, max_tokens, offset)
+
+
+def _fill(page: Page, data: dict):
+    for k in ("title", "description", "author", "published", "modified", "site", "lang", "links"):
+        if data.get(k):
+            setattr(page, k, data[k])
+    page.markdown = data.get("markdown", "")
+
+
+def _slice(page: Page, query: str, max_tokens: int, offset: int) -> Page:
+    """What to show: the passages relevant to `query`, else `max_tokens` of the page from `offset`."""
     if query and not offset:
         page.content, page.matched = focus(page.markdown, query, max_tokens)
     else:
         page.content, page.next_offset = truncate(page.markdown, max_tokens, offset)
     return page
+
+
+def _browser_refusal(f: Fetcher, url: str) -> str:
+    """Why the browser must not open this URL ('' when it may)."""
+    from .browser import NOT_INSTALLED, SWITCHED_OFF
+    if f.check_url(url):
+        return f.check_url(url)
+    if f.cfg.render == "never":
+        return SWITCHED_OFF
+    if not browser_available():
+        return NOT_INSTALLED
+    if f.cfg.respect_robots and not f.allowed(url):
+        return "disallowed by the site's robots.txt"
+    return ""
+
+
+def rendered_html(f: Fetcher, url: str, max_age: int | None = None) -> tuple:
+    """(html, url, error): a page as a browser shows it, for `extract` on pages built by JavaScript."""
+    try:
+        url = normalize_url(url)
+    except ValueError as e:
+        return "", url, f"bad URL: {e}"
+    err = _browser_refusal(f, url)
+    if err:
+        return "", url, err
+    html, _, _ = _rendered(f, url, max_age)
+    return (html, url, "") if html else ("", url, "the browser could not open it (the log says why)")
+
+
+def browse(f: Fetcher, url: str, actions: list | None = None, **kw) -> Page:
+    """Open a URL in a private browser, act on it (see browser.parse_actions), and read the result.
+
+    Keywords: query, max_tokens, offset, mode, links, max_age. Never raises for a bad page."""
+    t0 = time.monotonic()
+    try:
+        page = _browse(f, url, actions or [], **kw)
+    except Exception as e:                    # a page must never take the whole call down with it
+        page = Page(url=url, error=f"could not process the page ({type(e).__name__}: {e})"[:300])
+    if trace.current() is not None:
+        trace.event("page", url=url, ms=int((time.monotonic() - t0) * 1000), chars=len(page.markdown),
+                    via=page.via, status=page.status, error=page.error)
+    return page
+
+
+def _browse(f: Fetcher, url: str, actions: list, *, query: str = "", max_tokens: int = 6000, offset: int = 0,
+            mode: str = "main", links: str = "inline", max_age: int | None = None) -> Page:
+    from . import browser
+    try:
+        url = normalize_url(url)
+    except ValueError as e:
+        return Page(url=url, error=f"bad URL: {e}")
+    err = _browser_refusal(f, url)
+    if err:
+        return Page(url=url, error=err)
+    key = "browsed:" + url + ("|" + json.dumps(actions, sort_keys=True, ensure_ascii=False) if actions else "")
+    saved = f.cache.get(key) if max_age != 0 else None
+    if saved is not None and time.time() - saved.fetched_at <= _RENDER_TTL:
+        meta = json.loads(saved.headers.get("x-visit") or "{}")
+        v = browser.Visit(url=meta.get("url") or url, html=saved.text, status=meta.get("status") or 200,
+                          consent=meta.get("consent", ""), steps=meta.get("steps", []),
+                          controls=[tuple(c) for c in meta.get("controls", [])])
+        fetched_at = saved.fetched_at
+        trace.event("render", url=url, cached=True, chars=len(saved.body))
+    else:
+        if trace.remaining(99) <= 10:
+            return Page(url=url, error=_OUT_OF_TIME)
+        v, fetched_at = browser.visit(f, url, actions, styles=True, controls=True), time.time()
+        if v.html and not v.error and v.complete:
+            meta = {"url": v.url, "status": v.status, "consent": v.consent, "steps": v.steps, "controls": v.controls}
+            f.cache.put(key, Response(url=key, final_url=v.url, status=200, fetched_at=fetched_at,
+                                      body=v.html.encode("utf-8"), headers={"content-type": "text/html; charset=utf-8",
+                                                                            "x-visit": json.dumps(meta)}))
+    if v.not_html and not actions:            # a PDF, feed or JSON: the ordinary reader handles those
+        return _read(f, url, query=query, max_tokens=max_tokens, offset=offset, mode=mode, links=links,
+                     max_age=max_age)
+    page = Page(url=url, final_url=v.url, status=v.status, via="browser", content_type="text/html",
+                fetched_at=fetched_at, rendered_at=fetched_at)
+    page.steps = ([f'cookie banner: pressed "{v.consent}"'] if v.consent else []) + list(v.steps)
+    page.controls = list(v.controls)
+    if v.error or not v.html:
+        page.error = v.error or "the browser returned no page"
+        return page
+    data = extract_html(v.html, v.url or url, mode, links, False)
+    _fill(page, data)
+    if not page.markdown.strip() or data.get("empty"):
+        page.markdown = ""
+        page.error = (f"HTTP {v.status}" if v.status >= 400 else
+                      "page has no readable text (the browser loaded it, but no article text appeared)")
+    elif v.status >= 400 and len(page.markdown) < 1500:
+        page.error = f"HTTP {v.status}"
+    if page.error:
+        page.markdown = ""
+        return page
+    return _slice(page, query, max_tokens, offset)
 
 
 def read_many(f: Fetcher, urls: list, workers: int = 8, wait_for: float | None = None, **kw) -> list:

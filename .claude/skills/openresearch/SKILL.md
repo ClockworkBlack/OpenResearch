@@ -19,6 +19,7 @@ package is installed (`pip install`), and from the repo folder without installin
 | Find the right page on a known site | `map` with `search` |
 | Read a whole section of a site | `crawl` with `include` globs |
 | Tables, lists of items, metadata as JSON | `extract` |
+| Content behind a click, a site's own search box, a dropdown or scrolling | `browse` with `actions` |
 
 ## Getting good results
 
@@ -44,6 +45,8 @@ package is installed (`pip install`), and from the repo folder without installin
 - Cite sources by the URL given in the reply, with the published date when one is shown; say
   "undated" when it is not.
 - Local or private-network sites need `--allow-private` (CLI) or `OPENRESEARCH_ALLOW_PRIVATE=1`.
+- `browse` types search terms only. Never give it personal details, passwords or anything from the
+  user's own accounts: it refuses such fields, and each call starts from an empty, private browser.
 
 ## When a call is slow, empty or odd
 

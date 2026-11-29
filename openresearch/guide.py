@@ -18,6 +18,7 @@ Pick the tool by the job:
 - A whole section of a site (docs, a blog): `crawl` with `query` and `include` globs.
 - Tables, product lists, metadata as JSON: `extract`.
 - What a blog, news site, project or changelog published lately: `feeds` with the sites or feed URLs.
+- A page that needs a click, its own search box, a dropdown or scrolling: `browse` with `actions`.
 - A call was slow, empty or odd: `log` with the call id printed at the end of the result.
 
 Five rules that matter most:
@@ -142,6 +143,16 @@ Some of these sites limit automated readers; the result says so when a feed cann
 
 **Data in tables**
 `extract` with `want: ["tables"]`, or `selectors` for repeated items; it returns JSON without guessing.
+For a table built by JavaScript, add `render: true`.
+
+**Use a site's own search, filters or "Load more"**
+`browse` with `actions`, in order: `{"type": "terms"}` fills the page's search box and presses Enter
+(`into` names another field), `{"click": "Load more"}` or `{"click": "Next"}` by the visible text,
+`{"select": "2025", "into": "Year"}` for a dropdown, `{"scroll": 5}` for pages that load as you scroll,
+`{"wait": "Results"}` for slow content. The reply lists each step's outcome and the page's buttons,
+fields and dropdowns, so the next call can pick up from there; each call starts from a fresh, empty
+browser. Type search terms only: personal-detail and sign-in fields are refused, and forms that post
+data are stopped. Many sites' robots.txt disallow their search pages; the step then says so.
 """
 
 TROUBLESHOOTING = """\
@@ -162,9 +173,13 @@ failed, which pages could not be read and why, and suggestions. `log` with `stat
 - **An engine keeps failing**: the call note and `log` say which; the others still run. A keyed engine
   (Tavily, Brave) on the server makes search dependable.
 - **Empty page, "loading", or "built by JavaScript"**: `fetch` the same URL with `render: true`. It opens
-  a browser, which takes 10-45s the first time; the page is then remembered for 6 hours, so asking again is
-  instant. Nothing is rendered unless you ask, so other pages are never slowed down. Or look for the same
-  content elsewhere.
+  a private browser, which takes 10-45s the first time; the page is then remembered for 6 hours, so asking
+  again is instant. Nothing is rendered unless you ask, so other pages are never slowed down. Or look for
+  the same content elsewhere.
+- **"HTTP 403" on a page you need**: some sites refuse anything that is not a browser. `fetch` with
+  `render: true` tries the private browser once, before the archived copy; if that fails too, move on.
+- **The content is behind a button, tab, "Load more" or the site's own search**: `browse` with `actions`.
+  When a step fails, the reply says why and lists the controls the page does have.
 """
 
 

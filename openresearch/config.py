@@ -31,6 +31,8 @@ class Config:
     render: str = "ask"              # ask: only when the caller asks | auto: when a page comes back empty |
                                      # always | never. Needs Playwright.
     render_concurrency: int = 1      # browsers open at once: each needs ~150-250 MB of memory
+    browser_block_trackers: bool = True  # the browser drops requests to ad and tracking networks
+    browser_user_agent: str = ""     # "" = an ordinary Chromium's, so the browser does not stand out
     engines: list = field(default_factory=list)          # override default web engines
     exclude_domains: list = field(default_factory=list)  # never return these
     prefer_domains: list = field(default_factory=list)   # rank these higher

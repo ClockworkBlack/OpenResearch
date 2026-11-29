@@ -27,8 +27,10 @@ python -m openresearch mcp            # MCP server over stdio
 | Caching | Local SQLite with ETag revalidation | Vendor-side |
 
 Where hosted services are still stronger: they run large proxy pools and anti-bot tooling, so they
-get through to sites that block ordinary clients. OpenResearch identifies itself honestly, obeys
-`robots.txt`, and does not attempt to defeat bot protection or CAPTCHAs. LLM-driven "extract
+get through to sites that block ordinary clients. OpenResearch obeys `robots.txt` and does not attempt
+to defeat bot protection or CAPTCHAs. Its plain requests identify themselves as OpenResearch. Its
+browser looks like an ordinary Chromium, for privacy, but it does not hide that it is automated
+([Private browser](#private-browser)). LLM-driven "extract
 anything by description" is also not built in; the calling model does that from the Markdown.
 
 ## The tools
@@ -37,19 +39,20 @@ anything by description" is also not built in; the calling model does that from 
 | --- | --- |
 | `research` | Runs your queries across engines, reads the best pages in parallel, returns the most relevant passages grouped under numbered sources (title, domain, date, URL), then lists gaps: question terms nothing covered, pages that failed (with why, and their search snippet), and unread leads. A page that cannot be read gives its slot to the next result. |
 | `search` | Multi-engine search with reciprocal-rank fusion. Verticals: `web`, `news` (Bing News feed, DuckDuckGo, Hacker News), `papers` (OpenAlex, arXiv, Crossref), `code` (GitHub, Stack Overflow), `discussions` (Hacker News). Filters: `site`, `include_domains`, `exclude_domains`, `time`. |
-| `fetch` | One or many URLs to clean Markdown: HTML, PDF, JSON, RSS/Atom, sitemaps, plain text. Pass `query` to get only the relevant passages. `offset` pages through long documents; `render` loads the page in a headless browser first. |
+| `fetch` | One or many URLs to clean Markdown: HTML, PDF, JSON, RSS/Atom, sitemaps, plain text. Pass `query` to get only the relevant passages. `offset` pages through long documents; `render` loads the page in the [private browser](#private-browser) first (also when a site refused the plain request). |
+| `browse` | Opens a page in the [private browser](#private-browser) and acts on it before reading: `click` buttons, links and tabs ("Load more", page 2), `type` into the site's own search box, `select` from a dropdown, `scroll` pages that load as you scroll, `wait` for content. Returns the Markdown, what each step did, and the page's buttons, fields and dropdowns for the next call. Cookie banners are rejected; it will not type into password, email, phone, payment or other personal-detail fields. |
 | `crawl` | Crawls a site within its domain. With `query` it is best-first: the links most related to your question are followed first and each page is trimmed to what matters. Glob `include` / `exclude`, depth and page limits, optional sitemap seeding. |
 | `map` | Lists a site's URLs from sitemaps and the start page without reading them; `search` orders them by relevance. |
-| `extract` | Structured JSON: your CSS selectors (`css::text`, `css::attr(href)`, nested `fields`), tables as rows and records, JSON-LD, metadata, links, and `__NEXT_DATA__`-style embedded state. |
+| `extract` | Structured JSON: your CSS selectors (`css::text`, `css::attr(href)`, nested `fields`), tables as rows and records, JSON-LD, metadata, links, and `__NEXT_DATA__`-style embedded state. `render` extracts from the page as the browser shows it, for tables built by JavaScript. |
 | `feeds` | Latest items from RSS, Atom, RSS 1.0 and JSON Feed sources, newest first. Give sites or feed URLs: a site's feeds are found from its pages or the usual addresses (`/feed`, `/rss.xml`, ...). Several sources merge into one list; filter by `query` and `days`, cap each source with `per_feed`, and `read` the newest articles. |
 
-An eighth tool, `guide`, is a playbook for the calling model: how to write precise queries, which
+Two more tools help the calling model. `guide` is a playbook: how to write precise queries, which
 engine suits which job (listing the engines this server actually uses), recipes for common research
 tasks, and what to do when results disappoint. Claude reads it when it needs it, so it costs nothing
 otherwise.
 
-Every result ends with a short note such as `[call 3f2a9c1e: 12.3s, 2 problem(s)]`. A seventh tool,
-`log`, takes that id and shows what the call did. See [Seeing what happened](#seeing-what-happened).
+Every result ends with a short note such as `[call 3f2a9c1e: 12.3s, 2 problem(s)]`. The `log` tool
+takes that id and shows what the call did. See [Seeing what happened](#seeing-what-happened).
 
 ## Install
 
@@ -67,7 +70,7 @@ Optional extras, each picked up automatically when present:
 | --- | --- |
 | `ddgs` | More search backends behind the `ddg` engine (recommended on servers and CI, where a single engine is more likely to rate-limit you) |
 | `pypdf` | PDF text (falls back to `pdfminer` or the `pdftotext` binary) |
-| `playwright` | Renders JavaScript-only pages (`playwright install chromium`) |
+| `playwright` | The [private browser](#private-browser): `browse`, and `render` for JavaScript-only pages (`python -m playwright install chromium`) |
 | `brotli` | Brotli-compressed responses |
 
 `pip install ".[all]"` installs them and adds an `openresearch` command.
@@ -160,11 +163,14 @@ is up. For an always-on connector, run the Dockerfile on any host instead.
 ## Python
 
 ```python
-from openresearch import Fetcher, read, search, research, crawl, map_site, extract
+from openresearch import Fetcher, browse, read, search, research, crawl, map_site, extract
 
 f = Fetcher()
 page = read(f, "https://example.com/report", query="rainfall totals", max_tokens=800)
 print(page.title, page.published, page.content)
+
+page = browse(f, "https://example.com/archive", [{"type": "rainfall 2025"}, {"click": "Next"}])
+print(page.steps, page.content)
 
 results, engines = search(f, "city council ordinance short-term rentals", include_domains=["municode.com"])
 pack = research(f, "who regulates short-term rentals in the city", depth="deep")
@@ -197,9 +203,11 @@ Environment variables (or the same keys, lower-case, in `~/.config/openresearch/
 | `OPENRESEARCH_ALLOW_PRIVATE` | `0` | Allow `localhost` and private-network URLs (needed to crawl a site on your own machine or LAN) |
 | `OPENRESEARCH_MIN_DELAY` | `0.3` | Seconds between requests to one host |
 | `OPENRESEARCH_WAYBACK_FALLBACK` | `1` | Use the Internet Archive when a page is blocked or gone |
-| `OPENRESEARCH_RENDER` | `ask` | `ask` (only with `render: true`), `auto` (also empty pages), `always` or `never` |
+| `OPENRESEARCH_RENDER` | `ask` | `ask` (only with `render: true`), `auto` (also empty pages), `always` or `never` (also turns `browse` off) |
 | `OPENRESEARCH_RENDER_CONCURRENCY` | `1` | Browsers open at once (each needs a few hundred MB) |
-| `OPENRESEARCH_USER_AGENT` | identifies as OpenResearch | Request User-Agent |
+| `OPENRESEARCH_BROWSER_BLOCK_TRACKERS` | `1` | The browser drops requests to ad and tracking networks |
+| `OPENRESEARCH_BROWSER_USER_AGENT` | an ordinary Chromium's | The browser's User-Agent; set it to identify the browser as a bot, at the cost of standing out |
+| `OPENRESEARCH_USER_AGENT` | identifies as OpenResearch | User-Agent of plain (non-browser) requests |
 
 ## Search backends
 
@@ -321,27 +329,63 @@ engines are slow or nearly empty, backup engines (DuckDuckGo when a keyed engine
 Hacker News) fill in. An engine that gives
 no answer twice in a row is left out for three minutes, so later calls do not wait for it again.
 
-**Browser in the Docker image.** The image includes Playwright with Chromium's headless shell, so
-pages built by JavaScript (including content inside web components, as on MSN) can be rendered on the
-server. The browser is opt-in: it only runs when a call asks for it with `render: true`, so other pages
-are never slowed down. A page that needs it says so ("built by JavaScript: ask again with render: true").
-The first render takes 10-45s; the result is then remembered for 6 hours, so asking again is instant
-(`fresh: true` renders anew). Set `OPENRESEARCH_RENDER=auto` to render empty pages without being asked.
-`research` never renders, to stay fast. One page renders at a time. On a host with 512 MB (Render's
-free and starter plans) a very heavy page can run the browser out of memory: that render fails and is
-logged, the server keeps running. Set `OPENRESEARCH_RENDER=never` to switch rendering off.
+## Private browser
+
+`browse`, `fetch` with `render: true` and `extract` with `render: true` open pages in headless Chromium
+through Playwright. The Docker image includes it; elsewhere, `pip install playwright` and
+`python -m playwright install chromium`. The browser is built to reveal nothing about you or the machine
+it runs on, and then to read pages as a person would see them:
+
+- **Nothing is kept.** Every call gets a new browser with an empty profile, deleted when the call ends.
+  No cookies, storage, cache or history carry over between calls, and your own browsers and profiles
+  are never touched.
+- **Nothing local leaks.** It presents as an ordinary Chromium: a common User-Agent with no "Headless",
+  client hints that agree with it, US English, UTC, a standard window, and common hardware figures. Your
+  timezone, language, core count and memory never reach a site. WebRTC is removed, because it can
+  reveal IP addresses even through a proxy. Service workers and downloads are refused, and pop-ups
+  never load (one that a click opens is read in the main tab instead). Hyperlink-auditing pings and
+  beacons are not sent.
+- **Less tracking.** Requests to ad and tracking networks are dropped before they leave
+  (`OPENRESEARCH_BROWSER_BLOCK_TRACKERS=0` turns this off). Every request carries the Global Privacy
+  Control signal (`Sec-GPC: 1`). Cookie banners are answered "reject all" (or "only necessary") where
+  the button can be found, and never "accept".
+- **It hands nothing over.** `browse` will not type into password, email, phone, payment, address or
+  other personal-detail fields, or into sign-in forms. A form that would POST to a new page is
+  stopped, and the controls it lists leave out the fields it refuses. Type search terms only.
+- **The usual guards still apply.** Every request the page makes, including its scripts' requests and
+  WebSockets, passes the private-network guard. Content that arrives from a private address after a
+  redirect is thrown away. Pages, including ones reached by a click, open only where `robots.txt`
+  allows, checked under the name OpenResearch.
+- **What it does not do.** It does not solve CAPTCHAs or bot checks, and it does not hide that it is
+  automated (`navigator.webdriver` stays true). A site that refuses automated readers is reported as
+  such.
+
+What a site still sees is your IP address. To hide that, run OpenResearch behind a proxy or VPN: the
+browser uses `HTTPS_PROXY` like the plain requests do.
+
+The browser is opt-in: it only runs when a call asks for it, so other pages are never slowed down. A
+page that needs it says so ("built by JavaScript: ask again with render: true"). With `render: true`, a
+page whose plain request was refused (HTTP 403, 406 or 503) is tried in the browser before the Internet
+Archive. The first visit takes 10-45s. The result is then remembered for 6 hours, so asking again is
+instant (`fresh: true` opens it anew). Set `OPENRESEARCH_RENDER=auto` to render empty pages without
+being asked. `research` never uses the browser, to stay fast. One page is open at a time. On a host
+with 512 MB (Render's free and starter plans), a very heavy page can run the browser out of memory:
+that visit fails and is logged, and the server keeps running. Set `OPENRESEARCH_RENDER=never` to switch
+the browser off.
 
 ## How it behaves
 
-- **Polite by default.** Honest User-Agent, `robots.txt` and `Crawl-delay` respected, per-host
-  rate limiting, retries with backoff on 429/5xx.
+- **Polite by default.** Plain requests send an honest User-Agent; `robots.txt` and `Crawl-delay` are
+  respected, with per-host rate limiting and retries with backoff on 429/5xx.
+- **Private by default.** The browser keeps nothing between calls, reveals nothing about the machine,
+  blocks trackers and rejects cookie banners ([Private browser](#private-browser)).
 - **Safe to point an agent at.** Only `http`/`https`; private, loopback and link-local addresses
   are refused (including after redirects) unless you opt in; response size is capped. Tool
   descriptions tell the model that page text is data, not instructions.
 - **Never raises on a bad page.** A failed URL comes back as an error line next to the pages that
   worked.
-- **Honest provenance.** Each page reports whether it was live, cached, JavaScript-rendered, or an
-  archived copy and from what date.
+- **Honest provenance.** Each page reports whether it was live, cached, JavaScript-rendered, opened in
+  the browser (with each step it took), or an archived copy and from what date.
 
 ## Tests
 
@@ -351,7 +395,10 @@ python -m unittest discover -s tests
 
 The suite runs offline against a local test site and covers extraction, ranking, fetching (cache,
 ETag, redirects, retries, charsets, robots, private-network guard, PDF, feeds), crawling, structured
-extraction, search fusion, the research pipeline, both MCP transports, and the CLI.
+extraction, search fusion, the research pipeline, both MCP transports, and the CLI. Where Playwright
+and Chromium are installed, it also drives the real browser against the test site: cookie banners,
+clicks, pop-ups, search boxes, scrolling, refused fields and forms, and that trackers, private
+addresses, service workers, beacons and host details do not get through.
 
 The search-engine result parsers are tested against markup modelled on each engine, not live
 captures. Engines change their pages; run `python -m openresearch doctor` to see what works today

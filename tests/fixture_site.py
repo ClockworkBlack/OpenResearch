@@ -92,6 +92,70 @@ BLOG = """<html><head><title>Widget Blog</title>
 <body><main><h1>Widget Blog</h1><p>Posts about widgets.</p></main></body></html>"""
 
 
+# Pages for the browser tests: each needs a click, a scroll, a search box or a cookie answer, or tries
+# to leak something the browser must stop.
+CONSENT = """<html><head><title>Consent wall</title></head><body>
+<div id="onetrust-banner-sdk" class="cookie-consent"><p>We value your privacy.</p>
+<button onclick="answer('ACCEPTED')">Accept all</button> <button onclick="answer('rejected')">Reject all</button></div>
+<main id="content"><p>Loading...</p></main>
+<script>function answer(v) { document.getElementById('onetrust-banner-sdk').remove();
+document.getElementById('content').innerHTML = '<h1>Behind the banner</h1><p>Cookie answer: ' + v + '. ' +
+'This article only appears once the cookie question has been answered one way or the other. '.repeat(8) + '</p>'; }
+</script></body></html>"""
+
+MORE = """<html><head><title>Widget catalogue</title></head><body><main><h1>Widget catalogue</h1>
+<p>Every widget we make, two at a time. The catalogue lists the range with the frequency each one runs at.</p>
+<ul id="list"><li>Widget one runs at 40 hertz</li><li>Widget two runs at 41 hertz</li></ul>
+<button id="more">Load more</button> <a href="/docs/b" target="_blank">Configuration in a new tab</a>
+<a href="/private/secret">Staff only</a> <button onclick="window.open('/docs/c')">Advanced, in a window</button>
+<div><button role="tab" onclick="document.getElementById('panel').textContent =
+ 'Specifications: damping coefficient 0.7 for every widget in the range.'">Specifications</button></div>
+<div id="panel"></div>
+<label for="year">Year</label><select id="year" onchange="document.getElementById('panel').textContent =
+ 'Catalogue for ' + this.value + ' selected: the range changes every year.'"><option>2025</option><option>2026</option></select>
+</main><script>document.getElementById('more').onclick = () => fetch('/more/items').then((r) => r.text())
+  .then((t) => { document.getElementById('list').insertAdjacentHTML('beforeend', t); });</script></body></html>"""
+
+MORE_ITEMS = "<li>Widget eleven, the hidden one, runs at 50 hertz</li><li>Widget twelve runs at 51 hertz</li>"
+
+SCROLL = """<html><head><title>Endless widgets</title></head><body><main><h1>Endless widgets</h1>
+<p>Scroll down for more widgets.</p><div style="height: 2400px">spacer</div><ul id="list"></ul></main>
+<script>let loading = false;
+window.addEventListener('scroll', () => {
+  if (loading || innerHeight + scrollY < document.documentElement.scrollHeight - 300) return;
+  loading = true;
+  fetch('/more/items').then((r) => r.text()).then((t) => { document.getElementById('list').insertAdjacentHTML('beforeend', t); });
+});</script></body></html>"""
+
+FIND = """<html><head><title>Search the archive</title></head><body><main><h1>Search the archive</h1>
+<p>Find any report in the widget archive by keyword. The archive holds every report since 1990.</p>
+<form action="/find/results" role="search"><label for="q">Search archive</label><input id="q" name="q" type="search">
+<button>Go</button></form>
+<form action="/subscribe" method="post"><label>Newsletter topic <input name="topic"></label><button>Subscribe</button></form>
+<form action="/signin" method="post"><input name="user" placeholder="Account"><input type="password" name="pw">
+<button>Sign in</button></form>
+<label>Contact <input name="contact_email"></label></main></body></html>"""
+
+# Writes what the page can see about the browser into the page, for the privacy test.
+PROBE = """<html><head><title>Probe</title></head><body><main><h1>What the page sees</h1><p id="out">waiting</p></main>
+<script>const d = navigator.userAgentData;
+document.getElementById('out').textContent = [
+  'agent=' + navigator.userAgent, 'brands=' + (d ? d.brands.map((b) => b.brand).join('+') : ''),
+  'zone=' + Intl.DateTimeFormat().resolvedOptions().timeZone, 'webrtc=' + typeof RTCPeerConnection,
+  'gpc=' + navigator.globalPrivacyControl, 'cores=' + navigator.hardwareConcurrency,
+  'language=' + navigator.language, 'automation=' + navigator.webdriver,
+  'filler: this sentence is here so the page has enough text to count as an article for the extractor.'].join(' ; ');
+</script></body></html>"""
+
+# Tries to reach a tracker, a private address, a service worker and a beacon; PORT is filled in.
+LEAKY = """<html><head><title>Leaky page</title><script src="http://tracker.localhost:PORT/pixel.js"></script></head>
+<body><main><h1>Leaky page</h1><p>This page tries to reach places it should not: a tracking script, an address on
+the local network, a service worker and a beacon. The browser lets none of them through, and reads this text.</p></main>
+<script>fetch('http://localhost:PORT/internal-api').catch(() => {});
+if (navigator.serviceWorker) navigator.serviceWorker.register('/sw.js').catch(() => {});
+if (navigator.sendBeacon) navigator.sendBeacon('/beacon', 'visit');</script></body></html>"""
+
+
 def _pdf(text: str) -> bytes:
     objs = [b"<< /Type /Catalog /Pages 2 0 R >>", b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R "
@@ -111,9 +175,17 @@ def _pdf(text: str) -> bytes:
     return out
 
 
+class _QuietServer(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        import sys
+        if not isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):   # a browser hanging up is normal
+            super().handle_error(request, client_address)
+
+
 class Site:
     def __init__(self):
         self.hits = {}
+        self.headers = {}
         self.puts = []
         self.posts = []
         site = self
@@ -134,7 +206,11 @@ class Site:
 
             def do_POST(self):                    # stands in for a search API that takes a JSON body
                 import json
-                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+                raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                try:
+                    body = json.loads(raw or b"{}")
+                except ValueError:                # a form post: recorded, so a test can say none arrived
+                    body = raw.decode("utf-8", "replace")
                 site.posts.append((self.path, self.headers.get("Authorization", ""), body))
                 if self.headers.get("Authorization") != "Bearer tvly-good":
                     return self._send(401, '{"detail": "bad key"}', "application/json")
@@ -153,6 +229,7 @@ class Site:
             def do_GET(self):
                 path = self.path.split("?")[0]
                 n = site.hits[path] = site.hits.get(path, 0) + 1
+                site.headers[path] = dict(self.headers)
                 base = f"http://127.0.0.1:{self.server.server_port}"
                 if path == "/robots.txt":
                     return self._send(200, f"User-agent: *\nDisallow: /private/\nSitemap: {base}/sitemap.xml\n", "text/plain")
@@ -163,8 +240,19 @@ class Site:
                 pages = {"/article": ARTICLE, "/docs/a": DOC_A, "/docs/b": DOC_B, "/docs/c": DOC_C,
                          "/blog/cats": CATS, "/spa": SPA, "/private/secret": "<html><body><p>secret</p></body></html>",
                          "/": "<html><body><main><h1>Home</h1><p><a href='/article'>Article</a> <a href='/docs/a'>Docs</a></p></main></body></html>"}
+                pages.update({"/consent": CONSENT, "/more": MORE, "/more/items": MORE_ITEMS, "/scroll": SCROLL,
+                              "/find": FIND, "/probe": PROBE,
+                              "/leaky": LEAKY.replace("PORT", str(self.server.server_port))})
                 if path in pages:
                     return self._send(200, pages[path])
+                if path == "/find/results":
+                    from html import escape
+                    from urllib.parse import parse_qs, urlsplit
+                    q = escape(parse_qs(urlsplit(self.path).query).get("q", [""])[0])
+                    return self._send(200, f"<html><head><title>Results for {q}</title></head><body><main>"
+                                           f"<h1>Results for {q}</h1><p>Three reports mention {q}: the 2019 survey, "
+                                           f"the 2023 review and the 2026 forecast, each with a chapter on it.</p>"
+                                           f"</main></body></html>")
                 if path == "/redirect":
                     return self._send(302, "", extra={"Location": "/article"})
                 if path == "/flaky":
@@ -218,7 +306,7 @@ class Site:
                     return self._send(503, "down")
                 self._send(404, "<html><body>not found</body></html>")
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.server = _QuietServer(("127.0.0.1", 0), H)
         self.base = f"http://127.0.0.1:{self.server.server_port}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 

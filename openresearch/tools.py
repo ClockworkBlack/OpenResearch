@@ -1,5 +1,5 @@
-"""The tools, defined once and shared by the MCP server and the CLI: six that read the web, and
-`log`, which shows what the others did."""
+"""The tools, defined once and shared by the MCP server and the CLI: eight that read the web,
+`log`, which shows what the others did, and `guide`, which says how to use them well."""
 from __future__ import annotations
 
 import json
@@ -76,7 +76,8 @@ TOOLS = [
             "Read one or more URLs as clean Markdown (HTML, PDF, JSON, RSS/Atom, plain text). Navigation, ads "
             "and boilerplate are removed. Pass `query` to get back only the passages relevant to it, which "
             "saves most of the tokens on long pages. Blocked or dead pages fall back to the Internet Archive; "
-            "JavaScript-only pages are rendered when Playwright is installed. Results are cached." + _UNTRUSTED),
+            "JavaScript-only pages are rendered when Playwright is installed. Results are cached. For a page "
+            "that needs a click, a search box or scrolling, use `browse`." + _UNTRUSTED),
         "inputSchema": {"type": "object", "required": ["urls"], "properties": {
             "urls": _list("One or more URLs. Several are fetched in parallel."),
             "query": _s("Return only passages relevant to this question."),
@@ -88,9 +89,9 @@ TOOLS = [
                         enum=["inline", "none"], default="inline"),
             "fresh": {"type": "boolean", "description": "Bypass the cache.", "default": False},
             "render": {"type": "boolean", "default": False, "description":
-                       "Load the page in a headless browser. Only when a page came back empty, as a loading "
-                       "placeholder, or with a note that it is built by JavaScript: the first render takes "
-                       "10-45s, then the page is remembered for 6 hours."},
+                       "Load the page in a private headless browser. Only when a page came back empty, as a "
+                       "loading placeholder, with a note that it is built by JavaScript, or refused (HTTP 403): "
+                       "the first render takes 10-45s, then the page is remembered for 6 hours."},
         }},
     },
     {
@@ -140,6 +141,9 @@ TOOLS = [
                           "\"all\": true, \"fields\": {\"name\": \"td:nth-child(1)\", \"vote\": \"td:nth-child(2)\"}}}"},
             "want": _list("Any of: meta, tables, jsonld, links, state. Default: meta, tables, jsonld."),
             "max_tokens": _i("Token budget for the reply.", 8000),
+            "render": {"type": "boolean", "default": False, "description":
+                       "Extract from the page as a private headless browser shows it, for tables and lists "
+                       "built by JavaScript. Slow the first time (10-45s), then remembered for 6 hours."},
         }},
     },
 ]
@@ -160,6 +164,45 @@ TOOLS.append({
         "per_feed": _i("Most items from any one feed (0 = no limit), so one busy feed does not crowd out the rest."),
         "read": _i("Also read the newest this many articles (up to 5), focused on `query`.", 0, minimum=0, maximum=5),
         "max_tokens": _i("Token budget for the reply.", 6000),
+    }},
+})
+
+_TARGET = "Visible text of the button, link or tab (or a CSS selector)."
+TOOLS.append({
+    "name": "browse",
+    "description": (
+        "Open a page in a private headless browser and act on it before reading: click a button, link or tab "
+        "(\"Load more\", \"Show all\", page 2), type into the site's own search box, choose from a dropdown, "
+        "scroll a page that loads as you scroll, or wait for content. Returns the page as Markdown, what each "
+        "step did, and the page's buttons, fields and dropdowns for a next call. Every call starts with an "
+        "empty profile and keeps nothing; cookie banners are rejected and trackers blocked. Type search terms "
+        "only: it refuses password, email, phone, payment and other personal-detail fields and sign-in forms. "
+        "Slower than `fetch` (10-45s): use `fetch` first, and `browse` when a page needs interaction."
+        + _UNTRUSTED),
+    "inputSchema": {"type": "object", "required": ["url"], "properties": {
+        "url": _s("Page to open."),
+        "actions": {"type": "array", "maxItems": 10, "description":
+                    "Steps, in order, each an object with one of click, type, select, scroll or wait, e.g. "
+                    "[{\"type\": \"heat pumps\"}, {\"click\": \"Next\"}] or [{\"scroll\": 5}]. Stops at the "
+                    "first step that fails and returns the page as it is. Omit to just open the page.",
+                    "items": {"type": "object", "properties": {
+                        "click": _s(_TARGET),
+                        "type": _s("Search terms to type, never personal details. Goes into the page's search "
+                                   "box unless `into` names a field."),
+                        "into": _s("With type or select: the field's label or placeholder (or a CSS selector)."),
+                        "submit": {"type": "boolean", "default": True,
+                                   "description": "With type: press Enter afterwards."},
+                        "select": _s("With `into`: the option to choose in a dropdown."),
+                        "scroll": _i("Scroll down this many screens.", minimum=1, maximum=20),
+                        "wait": _s("Text (or a CSS selector) to wait for, or a number of seconds up to 10."),
+                    }}},
+        "query": _s("Return only passages relevant to this question."),
+        "max_tokens": _i("Token budget for the page.", 6000),
+        "offset": _i("Continue a truncated page from this offset (from a previous reply)."),
+        "mode": _s("main = article content only; full = whole page including navigation",
+                   enum=["main", "full"], default="main"),
+        "fresh": {"type": "boolean", "default": False,
+                  "description": "Open the page anew instead of reusing the same visit from the last 6 hours."},
     }},
 })
 
@@ -194,12 +237,14 @@ TOOLS.append({
     }},
 })
 
-_TITLES = {"feeds": "Read RSS and Atom feeds", "guide": "How to research well", "log": "Show the call log", "research": "Research a question", "search": "Search the web", "fetch": "Read web pages",
+_TITLES = {"browse": "Browse a page privately", "feeds": "Read RSS and Atom feeds", "guide": "How to research well", "log": "Show the call log", "research": "Research a question", "search": "Search the web", "fetch": "Read web pages",
            "crawl": "Crawl a website", "map": "List a site's URLs", "extract": "Extract structured data"}
-for _t in TOOLS:      # every tool only reads the public web: clients may run them without a confirmation step
+for _t in TOOLS:      # these only read the public web: clients may run them without a confirmation step
     _t["title"] = _TITLES[_t["name"]]
     _t["annotations"] = {"title": _TITLES[_t["name"]], "readOnlyHint": True, "destructiveHint": False,
                          "idempotentHint": True, "openWorldHint": True}
+    if _t["name"] == "browse":   # clicking and typing on a site is not guaranteed to leave it unchanged
+        _t["annotations"].update(readOnlyHint=False, idempotentHint=False)
 
 
 def show_log(f: Fetcher, a: dict) -> str:
@@ -296,13 +341,26 @@ def _dispatch(f: Fetcher, name: str, a: dict) -> str:
         return f"{len(items)} URLs\n" + "\n".join(
             "- " + it["url"] + (f" | {it['text']}" if it["text"] else "") + (f" | {it['lastmod']}" if it["lastmod"] else "")
             for it in items)
+    if name == "browse":
+        from .browser import parse_actions
+        from .page import browse
+        page = browse(f, a["url"], parse_actions(a.get("actions")), query=a.get("query", ""),
+                      max_tokens=int(a.get("max_tokens") or 6000), offset=int(a.get("offset") or 0),
+                      mode=a.get("mode", "main"), max_age=0 if a.get("fresh") else None)
+        return page.render()
     if name == "extract":
-        r = f.fetch(a["url"])
-        if not r.ok:
-            page = read(f, a["url"], max_tokens=50)      # reuse the fallbacks for a useful error
-            raise ValueError(f"could not fetch {a['url']}: {page.error or r.error}")
-        data = extract(r.text, r.final_url or a["url"], a.get("selectors"),
-                       tuple(a.get("want") or ("meta", "tables", "jsonld")))
+        if a.get("render"):
+            from .page import rendered_html
+            html, url, err = rendered_html(f, a["url"], max_age=0 if a.get("fresh") else None)
+            if err:
+                raise ValueError(f"could not open {a['url']} in the browser: {err}")
+        else:
+            r = f.fetch(a["url"])
+            if not r.ok:
+                page = read(f, a["url"], max_tokens=50)      # reuse the fallbacks for a useful error
+                raise ValueError(f"could not fetch {a['url']}: {page.error or r.error}")
+            html, url = r.text, r.final_url or a["url"]
+        data = extract(html, url, a.get("selectors"), tuple(a.get("want") or ("meta", "tables", "jsonld")))
         text = json.dumps(data, indent=1, ensure_ascii=False)
         limit = int(a.get("max_tokens", 8000)) * 4
         if len(text) > limit:

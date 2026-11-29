@@ -317,6 +317,184 @@ class TestFetch(Base):
         self.assertEqual([p.title for p in pages], ["Docs: Configure", "", "Docs: Install"])
 
 
+class TestBrowserOffline(Base):
+    """The browser's rules and bookkeeping, without starting a browser."""
+
+    def test_actions_are_checked_before_anything_opens(self):
+        from openresearch.browser import describe, parse_actions
+        steps = parse_actions(["Load more", {"type": " heat pumps ", "into": "Search"}, {"scroll": 99},
+                               {"wait": "2"}, {"wait": "Results"}, {"select": "2026", "into": "Year"},
+                               {"type": "x", "submit": False}])
+        self.assertEqual(steps, [{"click": "Load more"}, {"type": "heat pumps", "into": "Search", "submit": True},
+                                 {"scroll": 20}, {"wait": 2.0}, {"wait": "Results"},
+                                 {"select": "2026", "into": "Year"}, {"type": "x", "submit": False}])
+        self.assertEqual([describe(x) for x in steps[:4]], ['click "Load more"',
+                         'type "heat pumps" into "Search" and press Enter', "scroll 20 screens", "wait 2s"])
+        for bad in ([{"click": "a", "type": "b"}], [{}], [{"scroll": "lots"}], [{"click": ""}], [{"click": "a", "into": "b"}],
+                    [{"hover": "x"}], [{"click": str(i)} for i in range(11)], "not a list of steps".split()):
+            with self.assertRaises(ValueError, msg=bad):
+                parse_actions(bad if bad != ["not", "a", "list", "of", "steps"] else 5)
+        with self.assertRaises(ValueError):                       # the tool says what is wrong
+            call(self.f, "browse", {"url": self.base + "/more", "actions": [{"push": "Load more"}]})
+
+    def test_personal_detail_fields_are_refused(self):
+        from openresearch.browser import refuse_field
+        refused = [{"type": "password"}, {"type": "email"}, {"type": "tel"}, {"type": "text", "signin": True},
+                   {"type": "text", "autocomplete": "cc-number"}, {"type": "text", "autocomplete": "shipping street-address"},
+                   {"type": "text", "name": "user_email"}, {"type": "text", "id": "billingPhone"},
+                   {"type": "text", "label": "Date of birth"}, {"type": "text", "placeholder": "Username"}]
+        for info in refused:
+            self.assertTrue(refuse_field(info), info)
+        allowed = [{"type": "search", "name": "q"}, {"type": "text", "placeholder": "Search phones"},
+                   {"type": "text", "label": "Search emails and newsletters"}, {"type": "text", "autocomplete": "off"},
+                   {"type": "text", "name": "topic", "label": "Newsletter topic"}]
+        for info in allowed:
+            self.assertEqual(refuse_field(info), "", info)
+
+    def test_trackers_and_a_plain_browser_identity(self):
+        from openresearch.browser import client_hints, is_tracker, plain_user_agent
+        self.assertTrue(is_tracker("www.google-analytics.com"))
+        self.assertTrue(is_tracker("stats.g.doubleclick.net."))
+        self.assertFalse(is_tracker("analytics.example.com"))
+        self.assertFalse(is_tracker("example.com"))
+        ua = plain_user_agent("158.0.8127.36")
+        self.assertIn("Chrome/158.0.0.0", ua)
+        self.assertNotIn("Headless", ua)
+        hints = client_hints("158.0.8127.36")       # what Chromium 158 itself sends, minus "HeadlessChrome"
+        self.assertEqual(hints["brands"], [{"brand": "Not.A/Brand", "version": "24"}, {"brand": "Chromium", "version": "158"}])
+        self.assertNotIn("Headless", json.dumps(hints))
+
+    def test_a_visit_is_remembered_and_shown_with_its_steps(self):
+        import openresearch.browser as B
+        visit = B.Visit(url=self.base + "/more", html="<html><body><main><h1>Catalogue</h1><p>" + "Widget text. " * 40
+                        + "</p></main></body></html>", status=200, consent="reject all",
+                        steps=['1. click "Load more": done'], controls=[("button", "Load more", ""), ("dropdown", "Year", "2025, 2026")])
+        self.f.cfg.render = "ask"
+        with mock.patch.object(B, "visit", return_value=visit) as opened, mock.patch.object(B, "available", return_value=True):
+            text = call(self.f, "browse", {"url": self.base + "/more", "actions": [{"click": "Load more"}]})
+            self.assertIn('Steps: cookie banner: pressed "reject all" | 1. click "Load more": done', text)
+            self.assertIn("opened in a private browser", text)
+            self.assertIn('- Dropdowns: "Year" (2025, 2026)', text)
+            call(self.f, "browse", {"url": self.base + "/more", "actions": [{"click": "Load more"}]})
+            self.assertEqual(opened.call_count, 1)                       # the same visit again: remembered
+            call(self.f, "browse", {"url": self.base + "/more", "actions": [{"click": "Load more"}], "fresh": True})
+            call(self.f, "browse", {"url": self.base + "/more", "actions": [{"scroll": 2}]})
+            self.assertEqual(opened.call_count, 3)                       # fresh, or other steps: opened anew
+            self.assertIn("robots.txt", call(self.f, "browse", {"url": self.base + "/private/secret"}))
+            self.assertEqual(opened.call_count, 3)                       # refused before a browser starts
+        self.f.cfg.render = "never"
+        self.assertIn("switched off", call(self.f, "browse", {"url": self.base + "/more"}))
+
+    def test_a_refused_page_is_tried_in_a_browser_when_asked(self):
+        import openresearch.page as P
+        shell = "<html><body><main><h1>Let in</h1><p>" + "The browser was let in. " * 30 + "</p></main></body></html>"
+        with mock.patch.object(P, "_render_js", return_value=shell) as browser:
+            self.assertIn("browser check", read(self.f, self.base + "/challenge").error)
+            self.assertEqual(browser.call_count, 0)                      # not asked: no browser
+            p = read(self.f, self.base + "/challenge", render="always")
+            self.assertEqual((p.via, p.status, browser.call_count), ("rendered", 200, 1))
+            self.assertIn("The browser was let in", p.markdown)
+            self.assertFalse(read(self.f, self.base + "/missing", render="always").ok)   # 404: gone, not refused
+            self.assertEqual(browser.call_count, 1)
+        with mock.patch.object(P, "_render_js", return_value=None):
+            p = read(self.f, self.base + "/challenge", render="always", max_age=0)
+            self.assertIn("a browser could not open it either", p.error)
+
+
+def _chromium_starts() -> bool:
+    from openresearch import browser
+    if not browser.available():
+        return False
+    try:
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as p:
+            browser._launch(p).close()
+        return True
+    except Exception:
+        return False
+
+
+class TestBrowser(Base):
+    """The real browser against the local test site. Skipped where Playwright or Chromium is missing."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not _chromium_starts():
+            raise unittest.SkipTest("Playwright with Chromium is not installed")
+        super().setUpClass()
+
+    def setUp(self):
+        super().setUp()
+        self.f.cfg.render = "ask"
+
+    def browse(self, path, *actions):
+        return call(self.f, "browse", {"url": self.base + path, "actions": list(actions)})
+
+    def test_nothing_about_the_host_reaches_the_site(self):
+        text = self.browse("/probe")
+        for seen in ("zone=UTC", "webrtc=undefined", "gpc=true", "cores=8", "language=en-US",
+                     "brands=Not.A/Brand+Chromium", "automation=true"):   # automation is not hidden
+            self.assertIn(seen, text)
+        self.assertNotIn("Headless", text)
+        sent = {k.lower(): v for k, v in self.site.headers["/probe"].items()}
+        self.assertEqual(sent["sec-gpc"], "1")
+        self.assertNotIn("Headless", sent["user-agent"] + sent["sec-ch-ua"])
+
+    def test_cookie_banners_are_rejected_never_accepted(self):
+        p = read(self.f, self.base + "/consent", render="always")         # fetch with render: true
+        self.assertIn("Cookie answer: rejected", p.markdown)
+        self.assertNotIn("ACCEPTED", p.markdown)
+        self.assertIn('cookie banner: pressed "reject all"', self.browse("/consent"))
+
+    def test_clicks_tabs_dropdowns_and_new_tab_links(self):
+        text = self.browse("/more", {"click": "Load more"}, {"click": "Specifications"})
+        self.assertIn("Widget eleven, the hidden one", text)
+        self.assertIn("damping coefficient 0.7", text)
+        self.assertIn('- Buttons: "Load more", "Advanced, in a window", "Specifications"', text)
+        self.assertIn("Catalogue for 2026 selected", self.browse("/more", {"select": "2026", "into": "Year"}))
+        text = self.browse("/more", {"click": "Configuration in a new tab"})  # target=_blank opens in place
+        self.assertIn("now at " + self.base + "/docs/b", text)
+        self.assertIn("42 hertz", text)
+        self.assertIn('click "Nothing like this": not found', self.browse("/more", {"click": "Nothing like this"}))
+        text = self.browse("/more", {"click": "Advanced, in a window"})        # a pop-up is read in the main tab
+        self.assertIn("now at " + self.base + "/docs/c", text)
+        self.assertIn("damping coefficient and the frequency response", text)
+        self.assertEqual(self.site.hits["/docs/c"], 1)                         # the pop-up itself loaded nothing
+
+    def test_site_search_and_what_it_will_not_type(self):
+        text = self.browse("/find", {"type": "damping"})
+        self.assertIn("Results for damping", text)
+        text = self.browse("/find", {"type": "me", "into": "Account"})
+        self.assertIn("refused: it is part of a sign-in form", text)
+        self.assertNotIn('"Account"', text.split("Controls on this page")[1])   # refused fields are not offered
+        text = self.browse("/find", {"type": "widgets", "into": "Newsletter topic"})
+        self.assertIn("stopped: that form would post data", text)
+        self.assertIn("Find any report in the widget archive", text)     # the page as it was before the step
+        self.assertFalse([path for path, *_ in self.site.posts if path in ("/subscribe", "/signin")])
+
+    def test_robots_trackers_and_private_addresses_are_stopped(self):
+        from urllib.parse import urlsplit
+        import openresearch.browser as B
+        text = self.browse("/more", {"click": "Staff only"})
+        self.assertIn("stopped: robots.txt does not allow", text)
+        self.assertIn("Widget catalogue", text)
+        self.assertNotIn("/private/secret", self.site.hits)
+        real = self.f.check_url
+        self.f.check_url = lambda u: "private-network address blocked" if urlsplit(u).hostname == "localhost" else real(u)
+        with mock.patch.object(B, "TRACKERS", frozenset({"tracker.localhost"})):
+            text = self.browse("/leaky")
+        self.assertIn("The browser lets none of them through", text)
+        for path in ("/pixel.js", "/internal-api", "/sw.js", "/beacon"):
+            self.assertNotIn(path, self.site.hits)
+        timeline = trace_text = call(self.f, "log", {"id": self.f.log.recent(1)[0]["id"]})
+        self.assertIn("stopped_tracker=1", timeline)
+        self.assertIn("stopped_private=1", trace_text)
+
+    def test_scrolling_loads_more(self):
+        text = self.browse("/scroll", {"scroll": 5})
+        self.assertIn("Widget eleven", text)
+
+
 class TestCrawl(Base):
     def test_map(self):
         items = map_site(self.f, self.base + "/docs/a", search="configuration guide")
@@ -682,10 +860,12 @@ class TestMcp(Base):
         self.assertEqual(r["result"]["protocolVersion"], "2025-03-26")
         self.assertIsNone(self.srv.handle({"jsonrpc": "2.0", "method": "notifications/initialized"}))
         tools = self.srv.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]
-        self.assertEqual({t["name"] for t in tools}, {"research", "search", "fetch", "crawl", "map", "extract", "feeds", "log", "guide"})
+        self.assertEqual({t["name"] for t in tools}, {"research", "search", "fetch", "crawl", "map", "extract", "feeds",
+                                                      "browse", "log", "guide"})
         for t in tools:
             self.assertEqual(t["inputSchema"]["type"], "object")
-            self.assertTrue(t["annotations"]["readOnlyHint"])
+            # browse clicks and types on sites, so clients are not told it leaves them unchanged
+            self.assertEqual(t["annotations"]["readOnlyHint"], t["name"] != "browse")
             json.dumps(t)
         self.assertEqual(self.srv.handle({"jsonrpc": "2.0", "id": 3, "method": "nope"})["error"]["code"], -32601)
 
@@ -735,7 +915,7 @@ class TestMcp(Base):
         try:
             self.assertEqual(post(url)[0], 404)
             self.assertEqual(post(url + "/wrong")[0], 404)
-            self.assertEqual(len(post(url, {"Authorization": "Bearer s3cret"})[1]["result"]["tools"]), 9)
+            self.assertEqual(len(post(url, {"Authorization": "Bearer s3cret"})[1]["result"]["tools"]), 10)
             self.assertEqual(post(url + "/s3cret")[0], 200)
         finally:
             http.shutdown()
