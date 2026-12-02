@@ -5,7 +5,7 @@ import json
 import os
 from dataclasses import dataclass, field, fields
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 ROBOTS_TOKEN = "OpenResearch"
 
 

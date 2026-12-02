@@ -163,7 +163,7 @@ is up. For an always-on connector, run the Dockerfile on any host instead.
 ## Python
 
 ```python
-from openresearch import Fetcher, browse, read, search, research, crawl, map_site, extract
+from openresearch import Fetcher, browse, read, search, research, crawl, map_site, extract, read_feeds
 
 f = Fetcher()
 page = read(f, "https://example.com/report", query="rainfall totals", max_tokens=800)
@@ -175,6 +175,8 @@ print(page.steps, page.content)
 results, engines = search(f, "city council ordinance short-term rentals", include_domains=["municode.com"])
 pack = research(f, "who regulates short-term rentals in the city", depth="deep")
 print(pack["text"])
+
+news = read_feeds(f, ["https://example.com/blog"], days=7, query="release")
 ```
 
 ## Configuration
@@ -385,7 +387,8 @@ the browser off.
   per site, even when many of its pages are asked for at once.
 - **No time thrown away.** A request that timed out is not repeated in the same call. A site that
   refuses connections is left alone for 90 seconds instead of being asked again and again. A response
-  stops at the call's time limit, however slowly the server sends it.
+  stops at the call's time limit, however slowly the server sends it. When `research` has to widen
+  thin results with simpler queries, it asks only the engines that answered the first time.
 - **Private by default.** The browser keeps nothing between calls, reveals nothing about the machine,
   blocks trackers and rejects cookie banners ([Private browser](#private-browser)).
 - **Safe to point an agent at.** Only `http`/`https`; private, loopback and link-local addresses
