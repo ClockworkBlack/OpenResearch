@@ -42,6 +42,8 @@ class Config:
     github_token: str = ""
     openalex_api_key: str = ""
     tool_timeout: float = 50.0       # seconds a tool call may take before it returns what it has (0 = no limit)
+    availability_timeout: float = 90.0  # `availability` opens a store finder and waits for the stock lookup: it
+                                     # may take this long when that is more than tool_timeout
     engine_timeout: float = 12.0     # seconds to wait for any one search engine
     log_keep: int = 300              # how many finished calls the log remembers
     log_stderr: bool = False         # also print one JSON line per call to stderr (for hosted logs)

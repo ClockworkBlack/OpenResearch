@@ -117,6 +117,18 @@ def main(argv=None) -> int:
     p.add_argument("--mode", default="main", choices=["main", "full"])
     p.add_argument("--fresh", action="store_true", help="open anew instead of reusing a visit from the last 6 hours")
 
+    p = sub.add_parser("availability", help="stock, quantity and store pickup for a product page",
+                       description="e.g. availability URL --location 30263 --store Newnan")
+    p.add_argument("url")
+    p.add_argument("--location", default="", help="ZIP/postal code or city for the page's store finder")
+    p.add_argument("--store", default="", help="the store to choose (part of its name or address)")
+    p.add_argument("--click", action=_Step, dest="actions", metavar="TEXT", help="first click this (a size, a colour)")
+    p.add_argument("--select", action=_Step, dest="actions", metavar="OPTION", help="first choose this option (with --into)")
+    p.add_argument("--into", action=_Step, dest="actions", metavar="FIELD", help="the dropdown for the --select before")
+    p.add_argument("--wait", action=_Step, dest="actions", metavar="TEXT|SECONDS", help="then wait for text or seconds")
+    p.add_argument("--max-tokens", type=int, default=4000)
+    p.add_argument("--fresh", action="store_true", help="look again instead of reusing a lookup from the last 10 minutes")
+
     p = sub.add_parser("crawl", help="crawl a site")
     p.add_argument("url")
     p.add_argument("--query", default="")

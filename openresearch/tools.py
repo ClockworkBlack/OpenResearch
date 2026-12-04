@@ -1,4 +1,4 @@
-"""The tools, defined once and shared by the MCP server and the CLI: eight that read the web,
+"""The tools, defined once and shared by the MCP server and the CLI: nine that read the web,
 `log`, which shows what the others did, and `guide`, which says how to use them well."""
 from __future__ import annotations
 
@@ -210,6 +210,31 @@ TOOLS.append({
 })
 
 TOOLS.append({
+    "name": "availability",
+    "description": (
+        "Whether a product is in stock, how many, at which store, and whether it can be picked up there. Give "
+        "the product page; `location` (a ZIP/postal code or city) and `store` choose the store the way a "
+        "shopper would, in a private browser, and the site's own inventory lookup is read as it loads. Returns "
+        "the listing's price and availability, a line per store with status, quantity and pickup exactly as "
+        "the site's data states them (field names and values included), and what the page itself shows. "
+        "Without `location` it reports the page's general (usually online) availability, often with no "
+        "browser. If the store asked for was not chosen, the reply says so and lists the page's controls: "
+        "call again with `store` set to one of the stores shown, or with `actions`. 15-80s with a location; "
+        "lookups are remembered for 10 minutes. Sites that block automated readers cannot be read." + _UNTRUSTED),
+    "inputSchema": {"type": "object", "required": ["url"], "properties": {
+        "url": _s("The product page (not a search or category page)."),
+        "location": _s("ZIP/postal code or city for the page's store or delivery-area finder, e.g. '30263'."),
+        "store": _s("Which store to choose from those offered: part of its name or address, e.g. 'Newnan'."),
+        "actions": {"type": "array", "maxItems": 10, "items": {"type": "object"}, "description":
+                    "`browse` steps to run before the store is chosen, e.g. [{\"click\": \"Large\"}] to pick a "
+                    "size or colour, or the exact clicks when the automatic store choice did not work."},
+        "max_tokens": _i("Token budget for the reply.", 4000),
+        "fresh": {"type": "boolean", "default": False,
+                  "description": "Look again instead of reusing a lookup from the last 10 minutes."},
+    }},
+})
+
+TOOLS.append({
     "name": "log",
     "description": (
         "What happened inside recent OpenResearch calls: which search engines answered or failed, which pages "
@@ -240,13 +265,13 @@ TOOLS.append({
     }},
 })
 
-_TITLES = {"browse": "Browse a page privately", "feeds": "Read RSS and Atom feeds", "guide": "How to research well", "log": "Show the call log", "research": "Research a question", "search": "Search the web", "fetch": "Read web pages",
+_TITLES = {"availability": "Check stock and store pickup", "browse": "Browse a page privately", "feeds": "Read RSS and Atom feeds", "guide": "How to research well", "log": "Show the call log", "research": "Research a question", "search": "Search the web", "fetch": "Read web pages",
            "crawl": "Crawl a website", "map": "List a site's URLs", "extract": "Extract structured data"}
 for _t in TOOLS:      # these only read the public web: clients may run them without a confirmation step
     _t["title"] = _TITLES[_t["name"]]
     _t["annotations"] = {"title": _TITLES[_t["name"]], "readOnlyHint": True, "destructiveHint": False,
                          "idempotentHint": True, "openWorldHint": True}
-    if _t["name"] == "browse":   # clicking and typing on a site is not guaranteed to leave it unchanged
+    if _t["name"] in ("browse", "availability"):   # clicking and typing on a site is not guaranteed to leave it unchanged
         _t["annotations"].update(readOnlyHint=False, idempotentHint=False)
 
 
@@ -272,6 +297,13 @@ def show_log(f: Fetcher, a: dict) -> str:
     return text
 
 
+def time_limit(cfg, name: str) -> float:
+    """Seconds a call of this tool may take (0 = no limit)."""
+    if name == "availability" and cfg.tool_timeout:
+        return max(cfg.tool_timeout, cfg.availability_timeout)
+    return cfg.tool_timeout
+
+
 def call(f: Fetcher, name: str, a: dict) -> str:
     """Run a tool and return its text result. Raises ValueError for bad input. The call is logged."""
     return call_traced(f, name, a)[0]
@@ -284,7 +316,7 @@ def call_traced(f: Fetcher, name: str, a: dict, tr: "trace.Trace | None" = None)
     if name == "guide":
         from .guide import guide
         return guide(f, a.get("topic", "")), None
-    tr = tr or trace.Trace(name, a, f.cfg.tool_timeout)
+    tr = tr or trace.Trace(name, a, time_limit(f.cfg, name))
     done = False
     try:
         with trace.active(tr):
@@ -351,6 +383,12 @@ def _dispatch(f: Fetcher, name: str, a: dict) -> str:
                       max_tokens=int(a.get("max_tokens") or 6000), offset=int(a.get("offset") or 0),
                       mode=a.get("mode", "main"), max_age=0 if a.get("fresh") else None)
         return page.render()
+    if name == "availability":
+        from .browser import parse_actions
+        from .stock import availability
+        return availability(f, a["url"], location=str(a.get("location") or ""), store=str(a.get("store") or ""),
+                            actions=parse_actions(a.get("actions")), max_tokens=int(a.get("max_tokens") or 4000),
+                            max_age=0 if a.get("fresh") else None)
     if name == "extract":
         if a.get("render"):
             from .page import rendered_html

@@ -202,6 +202,85 @@ def _pdf(text: str) -> bytes:
     return out
 
 
+# A shop's product page, built the way real ones are: the listing's JSON-LD says "in stock" in
+# general, and what one store has comes from an inventory lookup the page makes once a shopper has
+# opened the store finder, typed a ZIP code and chosen a store. A hidden template holds text for
+# every state, which must not be reported as what the page says.
+SHOP = """<html><head><title>Trail Lantern 400 | Example Outfitters</title>
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"Product","name":"Trail Lantern 400",
+"sku":"TL-400","mpn":"884411","brand":{"@type":"Brand","name":"Example"},"offers":{"@type":"Offer","price":"39.99",
+"priceCurrency":"USD","availability":"https://schema.org/InStock","seller":{"@type":"Organization","name":"Example Outfitters"}}}
+</script>
+<script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"product":{"sku":"TL-400","name":"Trail Lantern 400",
+"fulfillment":{"shipping":{"available":true,"availableQuantity":212}}}}}}</script></head><body>
+<header><button id="pick">Select store</button> <a href="/stores">Find a store</a></header>
+<main><h1>Trail Lantern 400</h1><p>A rechargeable camping lantern with four hundred lumens, a warm and a cool
+setting, and a hook for hanging it inside a tent. Ships free on orders over fifty dollars.</p>
+<div id="buy"><p id="status">Select a store to see pickup availability</p></div>
+<template><p>Out of stock at every store</p></template><div style="display:none">Sold out online</div></main>
+<div id="finder" role="dialog" aria-modal="true" hidden><h2>Find a store</h2>
+<form onsubmit="find(event)"><label for="zip">ZIP code</label>
+<input id="zip" name="zip" type="tel" autocomplete="postal-code"><button>Find stores</button></form>
+<ul id="stores"></ul></div>
+<form action="/checkout" method="post"><input name="full_name" placeholder="Full name">
+<input name="ship_zip" autocomplete="postal-code" placeholder="Shipping ZIP"><button>Buy now</button></form>
+<script>
+document.getElementById('pick').onclick = () => { document.getElementById('finder').hidden = false; };
+function find(e) { e.preventDefault();
+  fetch('/api/stores?zip=' + encodeURIComponent(document.getElementById('zip').value)).then((r) => r.json()).then((d) => {
+    document.getElementById('stores').innerHTML = d.stores.map((s) =>
+      '<li><h3>' + s.name + '</h3><p>' + s.address + '</p><button onclick="choose(' + s.storeId + ')">Set as my store</button></li>').join('');
+  }); }
+function choose(id) { document.getElementById('finder').hidden = true;
+  fetch('/api/inventory?sku=TL-400&store=' + id).then((r) => r.json()).then((d) => {
+    const s = d.availability[0];
+    document.getElementById('status').textContent = s.pickup.availableQuantity > 0 ?
+      s.pickup.availableQuantity + ' in stock at ' + s.store.name + '. Pick up today.' :
+      'Out of stock at ' + s.store.name + '. Not available for pickup.';
+  }); }
+</script></body></html>"""
+
+# Another common layout: a panel that lists every store as a button, with a box that narrows the
+# list by place. No ZIP form, no "set as my store" button, and the stock data names the store only
+# by its number.
+SHELF = """<html><head><title>Plain Shelf, white</title></head><body>
+<header><button onclick="document.getElementById('sheet').hidden = false">Select store</button>
+<a href="/stores">Find a location</a> <input type="search" aria-label="Search by product" name="q"></header>
+<main><h1>Plain Shelf, white</h1><p>A plain white shelf with five adjustable boards, eighty centimetres wide and two
+metres tall, which can be fixed to the wall with the bracket that comes in the box.</p>
+<div id="stock">Choose a store to check in-store stock</div></main>
+<div id="sheet" hidden><h2>Select store</h2><input type="search" aria-label="Search by location" oninput="narrow(this.value)">
+<button>Use your current location</button><ul>
+<li><button onclick="choose(257, this)">Atlanta, GA 441 16th Street, Atlanta</button></li>
+<li><button onclick="choose(211, this)">Baltimore, MD 8352 Honeygo Boulevard, Baltimore</button></li>
+<li><button onclick="choose(399, this)">Brooklyn, NY 1 Beard Street, Brooklyn</button></li></ul></div>
+<script>
+function narrow(v) { document.querySelectorAll('#sheet li').forEach((li) => {
+  li.hidden = !li.innerText.toLowerCase().includes(v.toLowerCase()); }); }
+function choose(id, b) { document.getElementById('sheet').hidden = true;
+  fetch('/api/shelf?store=' + id).then((r) => r.json()).then((d) => {
+    const q = d.availabilities[0].buyingOption.cashCarry.availability.quantity;
+    document.getElementById('stock').innerHTML = '<b>Store</b><p>' + (q ? 'In stock at ' : 'Out of stock at ') +
+      b.innerText.split(' ').slice(0, 2).join(' ') + '</p>';
+  }); }
+</script></body></html>"""
+
+SHOP_STORES = {"stores": [
+    {"storeId": 118, "name": "Newnan", "address": "1100 Bullsboro Dr, Newnan, GA 30263", "distance": "2.1 mi"},
+    {"storeId": 204, "name": "Peachtree City", "address": "200 Market Pl, Peachtree City, GA 30269", "distance": "11.4 mi"}]}
+
+
+def shop_inventory(store: str) -> dict:
+    stores = {s["storeId"]: s for s in SHOP_STORES["stores"]}
+    s = stores.get(int(store or 0), SHOP_STORES["stores"][0])
+    qty = 7 if s["storeId"] == 118 else 0
+    return {"sku": "TL-400", "availability": [{
+        "store": {"storeId": s["storeId"], "name": s["name"], "postalCode": s["address"][-5:]},
+        "pickup": {"availabilityStatus": "IN_STOCK" if qty else "OUT_OF_STOCK", "availableQuantity": qty,
+                   "isPickupEligible": bool(qty), "aisle": "Aisle 14" if qty else ""},
+        "delivery": {"availabilityStatus": "IN_STOCK", "sameDayEligible": False}}]}
+
+
 class _QuietServer(ThreadingHTTPServer):
     def handle_error(self, request, client_address):
         import sys
@@ -285,8 +364,25 @@ class Site:
                               "/find": FIND, "/probe": PROBE,
                               "/leaky": LEAKY.replace("PORT", str(self.server.server_port)),
                               "/grid": GRID.replace("PORT", str(self.server.server_port)), "/find-post": FIND_POST})
+                pages["/shop/lantern"], pages["/shop/shelf"] = SHOP, SHELF
+                pages["/shop/plain"] = SHOP.split("<header>")[0] + "<main><h1>Trail Lantern 400</h1></main></body></html>"
                 if path in pages:
                     return self._send(200, pages[path])
+                if path == "/api/shelf":
+                    import json
+                    store = self.path.split("store=")[-1]
+                    return self._send(200, json.dumps({"availabilities": [{
+                        "availableForCashCarry": store == "257", "availableForClickCollect": store == "257",
+                        "buyingOption": {"cashCarry": {"availability": {"quantity": 14 if store == "257" else 0}}},
+                        "classUnitKey": {"classUnitCode": store, "classUnitType": "STO"},
+                        "itemKey": {"itemNo": "20522046"}}]}), "application/json")
+                if path in ("/api/stores", "/api/inventory"):
+                    import json
+                    from urllib.parse import parse_qs, urlsplit
+                    q = parse_qs(urlsplit(self.path).query)
+                    site.queries = getattr(site, "queries", []) + [(path, {k: v[0] for k, v in q.items()})]
+                    data = SHOP_STORES if path == "/api/stores" else shop_inventory(q.get("store", ["0"])[0])
+                    return self._send(200, json.dumps(data), "application/json")
                 if path == "/find/results":
                     from html import escape
                     from urllib.parse import parse_qs, urlsplit

@@ -41,6 +41,7 @@ anything by description" is also not built in; the calling model does that from 
 | `search` | Multi-engine search with reciprocal-rank fusion. Verticals: `web`, `news` (Bing News feed, DuckDuckGo, Hacker News), `papers` (OpenAlex, arXiv, Crossref), `code` (GitHub, Stack Overflow), `discussions` (Hacker News). Filters: `site`, `include_domains`, `exclude_domains`, `time`. |
 | `fetch` | One or many URLs to clean Markdown: HTML, PDF, JSON, RSS/Atom, sitemaps, plain text. Pass `query` to get only the relevant passages. `offset` pages through long documents; `render` loads the page in the [private browser](#private-browser) first (also when a site refused the plain request). |
 | `browse` | Opens a page in the [private browser](#private-browser) and acts on it before reading: `click` buttons, links and tabs ("Load more", page 2), `type` into the site's own search box, `select` from a dropdown, `scroll` pages that load as you scroll, `wait` for content. Returns the Markdown, what each step did, and the page's buttons, fields and dropdowns for the next call. Cookie banners are rejected; it will not type into password, email, phone, payment or other personal-detail fields. |
+| `availability` | Whether a product is in stock, how many, at which store, and whether it can be picked up there. Give the product page, a `location` (ZIP/postal code or city) and a `store`: the store is chosen in the [private browser](#private-browser) the way a shopper would, and the shop's own inventory lookup is read as it loads. Each value comes back with the shop's field name and value beside the reading of it, plus the listing's JSON-LD offer and the sentences the page showed. See [Store stock and pickup](#store-stock-and-pickup). |
 | `crawl` | Crawls a site within its domain. With `query` it is best-first: the links most related to your question are followed first and each page is trimmed to what matters. Glob `include` / `exclude`, depth and page limits, optional sitemap seeding. |
 | `map` | Lists a site's URLs from sitemaps and the start page without reading them; `search` orders them by relevance. |
 | `extract` | Structured JSON: your CSS selectors (`css::text`, `css::attr(href)`, `css::markdown`, `css::outerhtml`, nested `fields`; `+ ~ :has() :is() :not() :nth-child(an+b)` and the rest of everyday CSS), tables as rows and records, JSON-LD, metadata, links, and `__NEXT_DATA__`-style embedded state. `render` extracts from the page as the browser shows it, for tables built by JavaScript. |
@@ -163,7 +164,7 @@ is up. For an always-on connector, run the Dockerfile on any host instead.
 ## Python
 
 ```python
-from openresearch import Fetcher, browse, read, search, research, crawl, map_site, extract, read_feeds
+from openresearch import Fetcher, availability, browse, read, search, research, crawl, map_site, extract, read_feeds
 
 f = Fetcher()
 page = read(f, "https://example.com/report", query="rainfall totals", max_tokens=800)
@@ -177,6 +178,7 @@ pack = research(f, "who regulates short-term rentals in the city", depth="deep")
 print(pack["text"])
 
 news = read_feeds(f, ["https://example.com/blog"], days=7, query="release")
+print(availability(f, "https://shop.example/p/lantern", location="30263", store="Newnan"))
 ```
 
 ## Configuration
@@ -193,6 +195,7 @@ Environment variables (or the same keys, lower-case, in `~/.config/openresearch/
 | `TAVILY_API_KEY` | | Add Tavily as an engine |
 | `OPENRESEARCH_OPENALEX_API_KEY` | | Your own OpenAlex key for paper search (keyless requests share a small daily budget per IP address) |
 | `OPENRESEARCH_TOOL_TIMEOUT` | `50` | Seconds a tool call may take before it returns what it has (`0` = no limit) |
+| `OPENRESEARCH_AVAILABILITY_TIMEOUT` | `90` | Seconds an `availability` call may take: it opens a store finder and waits for the stock lookup (used when larger than the tool timeout) |
 | `OPENRESEARCH_ENGINE_TIMEOUT` | `12` | Seconds to wait for any one search engine |
 | `OPENRESEARCH_LOG_KEEP` | `300` | How many finished calls the log remembers |
 | `OPENRESEARCH_LOG_STDERR` | `0` | Also print one JSON line per call to stderr |
@@ -331,6 +334,44 @@ engines are slow or nearly empty, backup engines (DuckDuckGo when a keyed engine
 Hacker News) fill in. An engine that gives
 no answer twice in a row is left out for three minutes, so later calls do not wait for it again.
 
+## Store stock and pickup
+
+A shop's product page usually says "in stock" in general and shows what one store has only after a
+store is chosen; that part is loaded by the page's scripts and never appears in the page source.
+`availability` does what a shopper does, in the private browser:
+
+1. opens the product page and, if you gave `actions`, runs them first (a size, a colour);
+2. finds the control that opens the store finder ("Select store", "Check nearby stores", "Pick up")
+   and the field for the area, and types `location` into it;
+3. chooses the store whose name or address contains `store`, and its "Set as my store" button if it has one;
+4. keeps the JSON the page loaded meanwhile (the inventory or fulfilment lookup) and the text the page showed.
+
+```
+python -m openresearch availability https://shop.example/p/lantern --location 30263 --store Newnan
+```
+
+```
+## Stores (the site's own data)
+From shop.example/api/inventory:
+- Newnan (store 118), 30263; item TL-400 | pickup: in stock, quantity 7 | availabilityStatus="IN_STOCK", availableQuantity=7, isPickupEligible=true | at availability[0].pickup
+## On the page (text the page showed)
+- 7 in stock at Newnan. Pick up today.
+```
+
+The reply has up to four parts: the **listing** (schema.org offer in JSON-LD, microdata or Open Graph:
+price and general availability), **stores** (records in the shop's data that name a store), **other
+availability data** (records that do not), and **on the page** (the visible sentences about stock and
+pickup; hidden templates are left out). Nothing is inferred: a quantity appears only where the shop's
+data or page states one, and each line carries the field names and values it was read from. With only
+`location`, the reply lists the stores the finder offered, to name one as `store`. Without either, the
+listing is read with a plain request when the page carries it, so no browser is opened.
+
+Limits: it reads what a shop publishes to an anonymous visitor. Shops that turn automated readers away
+(a browser check, or a connection that never answers) cannot be read, and the reply says so; shops
+whose robots.txt disallows the page are not opened. A store finder that works in an unusual way may
+need the exact clicks as `actions`; the reply lists the page's controls for that. Lookups are
+remembered for 10 minutes.
+
 ## Private browser
 
 `browse`, `fetch` with `render: true` and `extract` with `render: true` open pages in headless Chromium
@@ -358,7 +399,9 @@ it runs on, and then to read pages as a person would see them:
   them, page through tables, switch tabs and search by posting the page's state back to themselves),
   and a search form that posts the terms a step typed into its search box (as Drupal sites such as
   georgia.gov do). Neither is followed once a step has typed into a message box, so `browse` never
-  sends a comment or a contact message.
+  sends a comment or a contact message. A ZIP/postal code may be typed into a store or delivery-area
+  finder, because a shop will not say what a store has without an area to look in; the same field
+  inside an address or checkout form (among name, street, email or phone fields) is still refused.
 - **The usual guards still apply.** Every request the page makes, including its scripts' requests and
   WebSockets, passes the private-network guard. Content that arrives from a private address after a
   redirect is thrown away. Pages, including ones reached by a click, open only where `robots.txt`

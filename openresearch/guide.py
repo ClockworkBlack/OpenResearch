@@ -19,6 +19,8 @@ Pick the tool by the job:
 - Tables, product lists, metadata as JSON: `extract`.
 - What a blog, news site, project or changelog published lately: `feeds` with the sites or feed URLs.
 - A page that needs a click, its own search box, a dropdown or scrolling: `browse` with `actions`.
+- Whether a shop has a product in stock, how many, at which store, and pickup: `availability` with the
+  product page, `location` (ZIP or city) and `store`.
 - A call was slow, empty or odd: `log` with the call id printed at the end of the result.
 
 Five rules that matter most:
@@ -145,13 +147,30 @@ automated readers by their robots.txt, so they cannot be read.
 `extract` with `want: ["tables"]`, or `selectors` for repeated items; it returns JSON without guessing.
 For a table built by JavaScript, add `render: true`.
 
+**Is it in stock at a store / can it be picked up**
+1. Find the product page (`search` with the product name and `site:` the shop, or `map` the shop).
+2. `availability` with that `url` and `location` (a ZIP/postal code or city). It opens the shop's store
+   finder, gives it the area and reads the stock lookup the page makes. The reply lists the stores the
+   finder offered.
+3. Call again with `store` set to one of them (part of its name or address is enough) to choose it; the
+   reply then has a line per store and channel: status, quantity, pickup, each with the site's own
+   field names and values, and the sentences the page showed ("7 in stock at Newnan").
+Report the quantity only when a line states one; "in stock" without a number means the site did not
+give a count. The "Listing" section is the page's general, usually online, availability: do not present
+it as a store's stock. For a size or colour, pass `actions` such as `[{"click": "Large"}]`; they run
+before the store is chosen. If a step failed, the reply says which and lists the page's controls: pass
+the exact clicks as `actions`. Each lookup is remembered for 10 minutes (`fresh: true` looks again).
+Shops that block automated readers (the reply says "browser check", or times out) cannot be read:
+say so, and give the store's phone number or the product page instead of guessing.
+
 **Use a site's own search, filters or "Load more"**
 `browse` with `actions`, in order: `{"type": "terms"}` fills the page's search box and presses Enter
 (`into` names another field), `{"click": "Load more"}` or `{"click": "Next"}` by the visible text,
 `{"select": "2025", "into": "Year"}` for a dropdown, `{"scroll": 5}` for pages that load as you scroll,
 `{"wait": "Results"}` for slow content. The reply lists each step's outcome and the page's buttons,
 fields and dropdowns, so the next call can pick up from there; each call starts from a fresh, empty
-browser. Type search terms only: personal-detail and sign-in fields are refused, and forms that post
+browser. Type search terms only: personal-detail and sign-in fields are refused (a ZIP code may go into a store
+or delivery-area finder, not into an address form), and forms that post
 data are stopped, except on the same site the postbacks that ASP.NET and JSF sites (many government and
 court portals) use for "Next", tabs and dropdowns, and search forms that post the terms you typed (as
 georgia.gov's do). Many sites' robots.txt disallow their search pages; the step then says so.
@@ -182,6 +201,11 @@ failed, which pages could not be read and why, and suggestions. `log` with `stat
   `render: true` tries the private browser once, before the archived copy; if that fails too, move on.
 - **The content is behind a button, tab, "Load more" or the site's own search**: `browse` with `actions`.
   When a step fails, the reply says why and lists the controls the page does have.
+- **A shop page says "select a store" or shows no stock**: stock per store is loaded only once a store
+  is chosen. Use `availability` with `location` and `store`, not `fetch`.
+- **`availability` found no per-store data**: read the Steps line. If the store was not chosen, name a
+  `store` from the list in the reply, or pass the clicks as `actions`. If the steps worked, the shop may
+  not publish store stock for that product.
 - **Meeting, agenda and records portals** (BoardDocs, Simbli, Legistar, Granicus, CivicClerk and
   similar) build their lists with JavaScript: `fetch` with `render: true`, or `browse` to choose a year
   or a board, or to go to the next page.

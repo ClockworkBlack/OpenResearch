@@ -484,6 +484,25 @@ class TestBrowserOffline(Base):
         for info in allowed:
             self.assertEqual(refuse_field(info), "", info)
 
+    def test_a_zip_code_goes_into_a_store_finder_but_not_an_address_form(self):
+        from openresearch.browser import location_field, refuse_field
+        finder = [{"type": "tel", "autocomplete": "postal-code", "label": "ZIP code", "company": 0},
+                  {"type": "text", "autocomplete": "postal-code", "name": "q", "company": 0},
+                  {"type": "tel", "placeholder": "Enter postcode"}, {"type": "search", "label": "Search by location"},
+                  {"type": "text", "placeholder": "City, state or ZIP"}]
+        for info in finder:
+            self.assertEqual(refuse_field(info), "", info)
+            self.assertTrue(location_field(info), info)
+        # the same field among name, street, email or phone fields is part of someone's address
+        for info in ({"type": "text", "autocomplete": "postal-code", "label": "ZIP code", "company": 2},
+                     {"type": "tel", "label": "ZIP code", "company": 1}, {"type": "tel", "label": "Mobile"},
+                     {"type": "tel", "label": "Phone or ZIP"}, {"type": "text", "autocomplete": "postal-code", "signin": True},
+                     {"type": "text", "autocomplete": "shipping postal-code street-address"}):
+            self.assertTrue(refuse_field(info), info)
+            self.assertFalse(location_field(info), info)
+        for info in ({"type": "search", "name": "q"}, {"type": "textarea", "label": "Delivery notes for your area"}):
+            self.assertFalse(location_field(info), info)          # not a place to type an area
+
     def test_postbacks_on_the_same_site_and_message_boxes(self):
         import openresearch.browser as B
         for body in ("__EVENTTARGET=ctl00%24grid&__EVENTARGUMENT=Page%242&__VIEWSTATE=abc",
@@ -689,9 +708,197 @@ class TestBrowser(Base):
         self.assertIn("Regular session, page one", text)
         self.assertEqual(len(posts()), 1)                                  # nothing more reached the site
 
+    def test_stock_at_a_chosen_store(self):
+        url = self.base + "/shop/lantern"
+        text = call(self.f, "availability", {"url": url, "location": "30263"})
+        self.assertIn('1. open the store finder ("Select store"): done | 2. type "30263" into "ZIP code": done', text)
+        self.assertIn("## Stores the site's finder offered", text)
+        self.assertIn("- Newnan (store 118): 1100 Bullsboro Dr, Newnan, GA 30263, 2.1 mi away", text)
+        self.assertIn("Ask again with `store` set to one of the stores listed.", text)
+        self.assertNotIn("Sold out online", text)                          # hidden text is not what the page says
+        self.assertNotIn("Out of stock at every store", text)
+        text = call(self.f, "availability", {"url": url, "location": "30263", "store": "Newnan"})
+        self.assertIn('3. choose the store "Newnan": clicked "Newnan -> Set as my store"', text)
+        self.assertIn("- Newnan (store 118), 30263; item TL-400 | pickup: in stock, quantity 7 | "
+                      'availabilityStatus="IN_STOCK", availableQuantity=7, isPickupEligible=true, aisle="Aisle 14"', text)
+        self.assertIn("- 7 in stock at Newnan. Pick up today.", text)
+        self.assertIn("- Trail Lantern 400 TL-400: in stock, price 39.99 USD", text)
+        text = call(self.f, "availability", {"url": url, "location": "30263", "store": "Peachtree"})
+        self.assertIn("- Peachtree City (store 204), 30269; item TL-400 | pickup: out of stock, quantity 0", text)
+        self.assertIn("- Out of stock at Peachtree City. Not available for pickup.", text)
+        text = call(self.f, "availability", {"url": url, "location": "30263", "store": "Atlantis"})
+        self.assertIn('choose the store "Atlantis": no store with that text is offered', text)
+        self.assertIn("Not every step worked", text)
+        self.assertNotIn("quantity 7", text)
+        # only the area went to the site, and only to its store finder; nothing was posted
+        self.assertEqual({q["zip"] for path, q in self.site.queries if path == "/api/stores"}, {"30263"})
+        self.assertFalse([path for path, *_ in self.site.posts if path == "/checkout"])
+        # browse may type a ZIP into the finder too, but not into the checkout form's ZIP field
+        text = call(self.f, "browse", {"url": url, "mode": "full", "actions": [
+            {"click": "Select store"}, {"type": "30263", "into": "ZIP code"}]})
+        self.assertIn("Peachtree City", text)
+        text = self.browse("/shop/lantern", {"type": "30263", "into": "Shipping ZIP"})
+        self.assertIn("refused: it asks for personal details", text)
+
+    def test_stock_where_stores_are_a_list_of_buttons(self):
+        url = self.base + "/shop/shelf"                                    # no ZIP form: a panel of stores
+        text = call(self.f, "availability", {"url": url, "store": "Atlanta"})
+        self.assertIn('1. open the store finder ("Select store"): done | 2. choose the store "Atlanta": '
+                      'clicked "Atlanta, GA 441 16th Street, Atlanta"', text)
+        self.assertIn("- store 257; item 20522046 | in store: in stock, quantity 14 | quantity=14", text)
+        self.assertIn("In stock at Atlanta, GA", text)
+        text = call(self.f, "availability", {"url": url, "location": "Baltimore", "store": "Honeygo"})
+        self.assertIn('2. type "Baltimore" into "Search by location": done', text)
+        self.assertIn('clicked "Baltimore, MD 8352 Honeygo Boulevard, Baltimore"', text)   # not the page's own button
+        self.assertIn("- store 211; item 20522046 | in store: out of stock, quantity 0", text)
+        self.assertNotIn("/stores", self.site.hits)                        # a link to another page is not a finder
+        self.assertIn("ERROR: HTTP 404", call(self.f, "availability", {"url": self.base + "/shop/none", "store": "x"}))
+
     def test_scrolling_loads_more(self):
         text = self.browse("/scroll", {"scroll": 5})
         self.assertIn("Widget eleven", text)
+
+
+class TestAvailability(Base):
+    """Reading stock, quantity and pickup out of a page and a site's own data, without a browser."""
+
+    def test_statuses_are_read_as_the_site_states_them(self):
+        from openresearch.stock import status_of
+        for value, status in (("https://schema.org/InStock", "in stock"), ("OutOfStock", "out of stock"),
+                              ("IN_STOCK", "in stock"), ("SOLD_OUT", "out of stock"), ("LimitedAvailability", "limited stock"),
+                              ("http://schema.org/PreOrder", "pre-order"), ("BackOrder", "backorder"),
+                              ("NOT_SOLD_IN_STORE", "not sold in stores"), ("UNAVAILABLE", "unavailable"),
+                              ("Discontinued", "discontinued"), ("InStoreOnly", "in store only"),
+                              ("Only 3 left", "limited stock"), ("shopify", ""), ("", ""), (None, "")):
+            self.assertEqual(status_of(value), status, value)
+
+    def test_offers_in_json_ld_microdata_and_metadata(self):
+        from openresearch.stock import from_jsonld, from_markup
+        product, offers = from_jsonld([{"@graph": [{"@type": "Product", "name": "Kettle", "sku": "K-1", "offers": {
+            "@type": "AggregateOffer", "lowPrice": 20, "highPrice": 25, "priceCurrency": "EUR", "offers": [
+                {"@type": "Offer", "price": "20", "priceCurrency": "EUR", "availability": "https://schema.org/InStoreOnly",
+                 "inventoryLevel": {"@type": "QuantitativeValue", "value": 4},
+                 "availableAtOrFrom": {"@type": "Place", "name": "Leeds", "branchCode": "L7",
+                                       "address": {"addressLocality": "Leeds", "postalCode": "LS1"}},
+                 "availableDeliveryMethod": "http://purl.org/goodrelations/v1#DeliveryModePickUp"},
+                {"@type": "Offer", "price": "25", "priceCurrency": "EUR", "availability": "OutOfStock"}]}}]}])
+        self.assertEqual(product, {"name": "Kettle", "sku": "K-1"})
+        self.assertEqual(offers[0]["price"], "20 EUR to 25")
+        self.assertEqual({k: offers[1][k] for k in ("status", "quantity", "store", "delivery_method")},
+                         {"status": "in store only", "quantity": 4, "store": "Leeds, Leeds, LS1, branch L7",
+                          "delivery_method": "delivery mode pick up"})
+        self.assertEqual(offers[2]["status"], "out of stock")
+        rows = from_markup(parse('<div itemprop="offers"><link itemprop="availability" href="http://schema.org/OutOfStock">'
+                                 '<meta itemprop="price" content="9.50"><meta itemprop="priceCurrency" content="GBP"></div>'
+                                 '<meta property="product:availability" content="instock">'))
+        self.assertEqual([(r["status"], r["source"]) for r in rows], [("out of stock", "microdata"),
+                                                                     ("in stock", "page metadata")])
+        self.assertEqual(rows[0]["price"], "9.50 GBP")
+
+    def test_store_stock_is_read_from_a_sites_own_data(self):
+        from openresearch.stock import from_json, stores_in
+        target = {"data": {"product": {"tcin": "76150374", "fulfillment": {
+            "shipping_options": {"availability_status": "IN_STOCK", "available_to_promise_quantity": 25.0},
+            "store_options": [{"location_name": "Newnan", "location_id": "1798",
+                               "location_available_to_promise_quantity": 3.0,
+                               "order_pickup": {"availability_status": "IN_STOCK", "pickup_date": "2026-12-04"},
+                               "ship_to_store": {"availability_status": "UNAVAILABLE"},
+                               "in_store_only": {"availability_status": "NOT_SOLD_IN_STORE"}}]}}}}
+        rows = {r["path"]: r for r in from_json(target, "api")}
+        store = rows["data.product.fulfillment.store_options[0]"]
+        self.assertEqual((store["store"], store["store_id"], store["item_id"], store["status"], store["quantity"]),
+                         ("Newnan", "1798", "76150374", "in stock", 3))
+        pickup = rows["product.fulfillment.store_options[0].order_pickup"]
+        self.assertEqual((pickup["store"], pickup["channel"], pickup["status"]), ("Newnan", "pickup", "in stock"))
+        self.assertEqual(pickup["facts"], {"availability_status": "IN_STOCK", "pickup_date": "2026-12-04"})
+        self.assertEqual(rows["product.fulfillment.store_options[0].ship_to_store"]["status"], "unavailable")
+        self.assertEqual(rows["product.fulfillment.store_options[0].ship_to_store"]["channel"], "ship to store")
+        self.assertEqual(rows["product.fulfillment.store_options[0].in_store_only"]["status"], "not sold in stores")
+        self.assertEqual(rows["data.product.fulfillment.shipping_options"]["quantity"], 25)
+        self.assertNotIn("store", rows["data.product.fulfillment.shipping_options"])
+        # a store named by a sibling object, flags that disagree with nothing, and a count that decides
+        depot = {"locations": [{"locationId": "0121", "storeName": "Newnan", "inventory": {
+            "quantity": 0, "isInStock": True, "isOutOfStock": False}}]}
+        (r,) = from_json(depot)
+        self.assertEqual((r["store"], r["store_id"], r["status"], r["quantity"]), ("Newnan", "0121", "out of stock", 0))
+        ikea = {"availabilities": [{"availableForCashCarry": True, "classUnitKey": {"classUnitCode": "257"},
+                                    "itemKey": {"itemNo": "20522046"},
+                                    "buyingOption": {"cashCarry": {"availability": {"quantity": 14}}}}]}
+        rows = from_json(ikea)
+        self.assertEqual([(r["store_id"], r["item_id"], r["channel"], r["quantity"]) for r in rows],
+                         [("257", "20522046", "in store", None), ("257", "20522046", "in store", 14)])
+        shop = {"title": "Tee", "variants": [{"title": "Large", "sku": "T-L", "available": True, "inventory_quantity": 5},
+                                             {"title": "Small", "sku": "T-S", "available": False}]}
+        self.assertEqual([(r["item"], r["item_id"], r["status"], r["quantity"]) for r in from_json(shop)],
+                         [("Large", "T-L", "in stock", 5), ("Small", "T-S", "out of stock", None)])
+        # a basket, a review that mentions stock and navigation are not availability
+        self.assertEqual(from_json({"cart": {"quantity": 2, "maxOrderQuantity": 10}, "nav": [{"label": "Stores"}],
+                                    "reviews": [{"title": "came back in stock", "rating": 5}]}), [])
+        found = stores_in({"stores": [{"storeId": 118, "name": "Newnan", "address": "1100 Bullsboro Dr", "distance": "2 mi"},
+                                      {"storeId": 118, "name": "Newnan"}], "product": {"name": "Lantern", "sku": "x"}})
+        self.assertEqual(found, [{"store": "Newnan", "store_id": "118", "address": "1100 Bullsboro Dr", "distance": "2 mi"}])
+
+    def test_page_text_and_embedded_data(self):
+        from openresearch.stock import embedded, from_text
+        lines = from_text("Trail Lantern 400\nNewnan\nIn stock\n\nA long paragraph about camping.\n"
+                          "Pick up today at Newnan\nIn stock\n" + "A review said it came back in stock. " * 9)
+        self.assertEqual(lines, ["Newnan | In stock", "Pick up today at Newnan", "Pick up today at Newnan | In stock"])
+        self.assertEqual(from_text("Ships fast.\nIn stock"), ["In stock"])   # a sentence before it is not its label
+        root = parse('<script>window.__INITIAL_STATE__ = {"sku": {"stockLevel": 2}}; var x = {not: json};</script>'
+                     '<script type="application/json" data-product>{"available": true}</script>')
+        self.assertEqual([d for _, d in embedded(root)], [{"sku": {"stockLevel": 2}}, {"available": True}])
+
+    def test_the_tool_reads_a_listing_without_a_browser(self):
+        text = call(self.f, "availability", {"url": self.base + "/shop/plain"})
+        self.assertIn("# Availability: Trail Lantern 400", text)
+        self.assertIn("read without a browser", text)
+        self.assertIn("Product: brand Example, sku TL-400, mpn 884411", text)
+        self.assertIn("- Trail Lantern 400 TL-400: in stock, price 39.99 USD, sold by Example Outfitters", text)
+        self.assertIn("delivery: in stock, quantity 212 | available=true, availableQuantity=212", text)
+        self.assertIn("ask again with `location`", text)
+        # a store was asked for but the browser is off: the listing is still read, and the reply says what is missing
+        text = call(self.f, "availability", {"url": self.base + "/shop/plain", "location": "30263"})
+        self.assertIn("switched off", text)
+        self.assertNotIn("in stock, price", text)
+        with self.assertRaises(ValueError):
+            call(self.f, "availability", {"url": self.base + "/shop/plain", "actions": [{"push": "x"}]})
+
+    def test_a_store_lookup_may_take_longer_than_other_calls(self):
+        from openresearch.tools import time_limit
+        self.assertEqual((time_limit(self.f.cfg, "fetch"), time_limit(self.f.cfg, "availability")), (50.0, 90.0))
+        self.f.cfg.tool_timeout = 0
+        self.assertEqual(time_limit(self.f.cfg, "availability"), 0)        # no limit stays no limit
+
+    def test_a_lookup_is_remembered_briefly_and_never_from_a_private_address(self):
+        import openresearch.browser as B
+        import openresearch.stock as K
+        self.f.cfg.render = "ask"
+        url, opened = self.base + "/shop/lantern", []
+
+        def visit(f, u, actions=(), **kw):
+            opened.append(kw)
+            return B.Visit(url=u, html="<title>Lantern</title>", text="Newnan\n7 in stock\n", steps=["1. choose: done"],
+                           data=[(self.base + "/api/inventory?store=118&key=secret",
+                                  {"store": {"storeId": 118, "name": "Newnan"}, "pickup": {"availableQuantity": 7}})])
+
+        with mock.patch.object(B, "available", return_value=True), mock.patch.object(B, "visit", side_effect=visit):
+            text = call(self.f, "availability", {"url": url, "location": "30263", "store": "Newnan"})
+            self.assertEqual(opened[0]["locate"], {"location": "30263", "store": "Newnan"})
+            self.assertTrue(opened[0]["capture"])
+            self.assertIn("- Newnan (store 118) | pickup: in stock, quantity 7 | availableQuantity=7 | at pickup", text)
+            self.assertIn("From 127.0.0.1/api/inventory:", text)
+            self.assertNotIn("secret", text)                               # a data address is named without its query
+            self.assertIn("- Newnan | 7 in stock", text)
+            again = call(self.f, "availability", {"url": url, "location": "30263", "store": "Newnan"})
+            self.assertIn("quantity 7", again)
+            call(self.f, "availability", {"url": url, "location": "30263", "store": "Peachtree City"})
+            call(self.f, "availability", {"url": url, "location": "30263", "store": "Newnan", "fresh": True})
+        self.assertEqual(len(opened), 3)
+        with mock.patch.object(B, "available", return_value=True):
+            self.assertIn("robots.txt", call(self.f, "availability", {"url": self.base + "/private/secret", "store": "x"}))
+        with mock.patch.object(K, "_TTL", 0), mock.patch.object(B, "available", return_value=True), \
+                mock.patch.object(B, "visit", return_value=B.Visit(url=url, error="blocked: private")):
+            self.assertIn("ERROR: blocked: private", call(self.f, "availability", {"url": url, "store": "Newnan"}))
 
 
 class TestCrawl(Base):
@@ -1098,11 +1305,11 @@ class TestMcp(Base):
         self.assertIsNone(self.srv.handle({"jsonrpc": "2.0", "method": "notifications/initialized"}))
         tools = self.srv.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]
         self.assertEqual({t["name"] for t in tools}, {"research", "search", "fetch", "crawl", "map", "extract", "feeds",
-                                                      "browse", "log", "guide"})
+                                                      "browse", "availability", "log", "guide"})
         for t in tools:
             self.assertEqual(t["inputSchema"]["type"], "object")
             # browse clicks and types on sites, so clients are not told it leaves them unchanged
-            self.assertEqual(t["annotations"]["readOnlyHint"], t["name"] != "browse")
+            self.assertEqual(t["annotations"]["readOnlyHint"], t["name"] not in ("browse", "availability"))
             json.dumps(t)
         self.assertEqual(self.srv.handle({"jsonrpc": "2.0", "id": 3, "method": "nope"})["error"]["code"], -32601)
 
@@ -1152,7 +1359,7 @@ class TestMcp(Base):
         try:
             self.assertEqual(post(url)[0], 404)
             self.assertEqual(post(url + "/wrong")[0], 404)
-            self.assertEqual(len(post(url, {"Authorization": "Bearer s3cret"})[1]["result"]["tools"]), 10)
+            self.assertEqual(len(post(url, {"Authorization": "Bearer s3cret"})[1]["result"]["tools"]), 11)
             self.assertEqual(post(url + "/s3cret")[0], 200)
         finally:
             http.shutdown()

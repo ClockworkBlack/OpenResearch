@@ -20,11 +20,17 @@ machine using it, and then to read the page as a person would see it:
   redirect is discarded. Pages open only where robots.txt allows.
 - It reads and hands nothing over. It will not type into password, email, phone, payment or other
   personal-detail fields, or into sign-in forms, and a form that would POST to a new page is stopped.
+  One thing a shop needs before it will say what a store has is the area to look in: a ZIP/postal
+  code may be typed into a store or delivery-area finder, a field that stands alone. The same
+  field among name, street, email or phone fields (an address or checkout form) is still refused.
   Two exceptions, both on the same site: a postback (ASP.NET and JSF sites page through tables,
   switch tabs and run their search by posting the page's state back to themselves), and a search
   form that posts the search terms a step typed into its search box (Drupal sites, georgia.gov among
   them, search that way). Neither is followed once a step typed into a message box (a comment or
   contact field), so a message is never sent.
+
+For `availability` it also keeps the JSON the page's own scripts loaded (the inventory lookups
+behind "3 in stock at ..."), which passed the same guard, and the text the page showed.
 
 It does not solve CAPTCHAs or bot checks, or hide that it is automated (`navigator.webdriver` stays
 true). A site that refuses automated readers is reported as such.
@@ -198,17 +204,35 @@ _REJECT_JS = r"""(phrases) => {
 }"""
 
 # What a field is, so personal-detail fields can be refused before anything is typed.
-_FIELD_INFO = """(el) => {
+_COMPANY_JS = r"""
+  const company = (el) => {
+    const scope = el.form || (el.closest && el.closest('form, [role=dialog], dialog, fieldset'));
+    if (!scope) return 0;
+    let n = 0;
+    for (const o of scope.querySelectorAll('input, textarea')) {
+      if (o === el) continue;
+      const t = (o.getAttribute('type') || '').toLowerCase();
+      if (['hidden', 'submit', 'button', 'checkbox', 'radio', 'search', 'reset', 'image'].includes(t)) continue;
+      const ac = (o.getAttribute('autocomplete') || '').toLowerCase();
+      const words = (o.getAttribute('name') || '') + ' ' + (o.id || '') + ' ' + (o.getAttribute('placeholder') || '');
+      if (['password', 'email', 'tel'].includes(t) || /name|street|address-line|email|tel|cc-|bday/.test(ac) ||
+          /name|street|address.?(?:line)?.?[12]|e-?mail|phone|card|password|birth/i.test(words)) n++;
+    }
+    return n;
+  };"""
+
+_FIELD_INFO = """(el) => {""" + _COMPANY_JS + """
   const form = el.form || (el.closest && el.closest('form'));
   const label = (el.labels && el.labels[0] ? el.labels[0].innerText : '') || el.getAttribute('aria-label') || '';
   return {type: (el.getAttribute('type') || el.tagName || '').toLowerCase(), autocomplete: el.getAttribute('autocomplete') || '',
           name: el.getAttribute('name') || '', id: el.id || '', label: label, placeholder: el.getAttribute('placeholder') || '',
           signin: !!(form && form.querySelector('input[type=password]')), role: el.getAttribute('role') || '',
+          company: company(el),
           in_search: !!(el.closest && el.closest('[role=search], form[action*=search i], form[id*=search i], form[class*=search i]'))};
 }"""
 
 # Buttons, fields and dropdowns the page shows, for the caller's next step.
-_CONTROLS_JS = r"""() => {
+_CONTROLS_JS = r"""() => {""" + _COMPANY_JS + r"""
   const clean = (s) => (s || '').replace(/\s+/g, ' ').trim().slice(0, 60);
   const shown = (el) => {
     const r = el.getBoundingClientRect();
@@ -222,7 +246,7 @@ _CONTROLS_JS = r"""() => {
     const form = el.form || el.closest('form');
     return {type: (el.getAttribute('type') || el.tagName).toLowerCase(), autocomplete: el.getAttribute('autocomplete') || '',
             name: el.getAttribute('name') || '', id: el.id || '', label: label(el), placeholder: el.getAttribute('placeholder') || '',
-            signin: !!(form && form.querySelector('input[type=password]'))};
+            signin: !!(form && form.querySelector('input[type=password]')), company: company(el)};
   };
   const out = [], seen = new Set();
   const add = (kind, name, extra) => {
@@ -232,7 +256,7 @@ _CONTROLS_JS = r"""() => {
     out.push([kind, name, extra || '']);
   };
   const skip = ['button', 'submit', 'reset', 'image', 'checkbox', 'radio', 'range', 'color', 'file', 'hidden',
-                'password', 'email', 'tel'];
+                'password', 'email'];
   for (const el of document.querySelectorAll('button, [role=button], [role=tab], summary, input, select, textarea')) {
     if (out.length >= 40) break;
     if (!shown(el)) continue;
@@ -248,10 +272,134 @@ _CONTROLS_JS = r"""() => {
   return out;
 }"""
 
+# The text a person sees, open shadow roots included (hidden templates and scripts are not text).
+_VISIBLE_TEXT = """() => {
+  const parts = [document.body ? document.body.innerText : ''];
+  const walk = (root) => root.querySelectorAll('*').forEach((el) => {
+    if (!el.shadowRoot) return;
+    for (const c of el.shadowRoot.children) if (c.innerText) parts.push(c.innerText);
+    walk(el.shadowRoot);
+  });
+  walk(document);
+  return parts.join('\\n').slice(0, 400000);
+}"""
+
+# Finds what the store picker needs and tags it for a click: the control that opens a store or
+# area finder ('opener'), the field for a ZIP code or city ('fields', every candidate with what it
+# is), the button that sends it ('submit'), a store in a list ('store') and the button that
+# confirms the choice ('confirm'). Returns the tagged control's text ('' when there is none).
+_MARK_JS = r"""([kind, arg]) => {""" + _COMPANY_JS + r"""
+  const TAG = 'data-openresearch-target';
+  const norm = (s) => (s || '').replace(/\s+/g, ' ').trim();
+  const all = (sel) => {
+    const out = [];
+    const walk = (root) => {
+      root.querySelectorAll(sel).forEach((e) => out.push(e));
+      root.querySelectorAll('*').forEach((e) => { if (e.shadowRoot) walk(e.shadowRoot); });
+    };
+    walk(document);
+    return out;
+  };
+  const shown = (el) => {
+    const r = el.getBoundingClientRect();
+    if (!r.width || !r.height) return false;
+    const s = getComputedStyle(el);
+    return s.visibility !== 'hidden' && s.display !== 'none';
+  };
+  const label = (el) => norm(el.getAttribute('aria-label') || el.innerText || el.value || el.getAttribute('title'));
+  const inDialog = (el) => !!el.closest('[role=dialog], dialog, [aria-modal=true]');
+  const CLICKABLE = 'button, [role=button], a, summary, [role=link], [role=tab], input[type=button], input[type=submit]';
+  all('[' + TAG + ']').forEach((e) => e.removeAttribute(TAG));
+  const mark = (el, text) => { el.setAttribute(TAG, kind); return text; };
+  // a link that leads to another page would leave the product: only in-page controls open a finder
+  const stays = (el) => {
+    if (el.tagName !== 'A' || el.getAttribute('role') === 'button') return true;
+    const href = (el.getAttribute('href') || '').trim();
+    return !href || href.startsWith('#') || href.toLowerCase().startsWith('javascript:');
+  };
+  if (kind === 'opener') {
+    const items = all(CLICKABLE).filter((el) => shown(el) && stays(el)).map((el) => [el, label(el)])
+      .filter(([, t]) => t && t.length <= 70);
+    for (const src of arg) {
+      const rx = new RegExp(src, 'i');
+      for (const [el, t] of items) if (rx.test(t)) return mark(el, t);
+    }
+    return '';
+  }
+  if (kind === 'fields') {
+    const skip = ['hidden', 'submit', 'button', 'reset', 'image', 'checkbox', 'radio', 'range', 'color', 'file',
+                  'password', 'email', 'date', 'time'];
+    const out = [];
+    const fields = all('input, [role=searchbox], [role=combobox]').filter((el) =>
+      el.tagName !== 'SELECT' && shown(el) && !el.disabled && !el.readOnly &&
+      !skip.includes((el.getAttribute('type') || '').toLowerCase()));
+    fields.sort((a, b) => inDialog(b) - inDialog(a));        // a finder that has just opened comes first
+    fields.slice(0, 30).forEach((el, i) => {
+      const form = el.form || el.closest('form');
+      const text = (el.labels && el.labels[0] ? el.labels[0].innerText : '') || el.getAttribute('aria-label') || '';
+      el.setAttribute(TAG, 'field-' + i);
+      out.push({index: i, type: (el.getAttribute('type') || el.tagName || '').toLowerCase(),
+                autocomplete: el.getAttribute('autocomplete') || '', name: el.getAttribute('name') || '', id: el.id || '',
+                label: norm(text), placeholder: el.getAttribute('placeholder') || '', role: el.getAttribute('role') || '',
+                signin: !!(form && form.querySelector('input[type=password]')), company: company(el),
+                in_search: !!el.closest('[role=search], form[action*=search i], form[id*=search i], form[class*=search i]'),
+                in_dialog: inDialog(el), in_header: !!el.closest('header, nav, [role=banner]')});
+    });
+    return out;
+  }
+  if (kind === 'submit') {
+    const field = all('[' + TAG + ']')[0] || document.activeElement;
+    const rx = /^(?:search|find|find (?:a |my |your )?stores?|go|apply|update|check|check availability|look ?up|submit|use|save|continue|see stores|show stores)$/i;
+    for (let n = field, i = 0; n && i < 5; i++, n = n.parentElement) {
+      const hit = [...n.querySelectorAll(CLICKABLE)].filter(shown)
+        .find((b) => rx.test(label(b)) || (b.getAttribute('type') || '').toLowerCase() === 'submit');
+      if (hit) return mark(hit, label(hit) || 'submit');
+    }
+    return '';
+  }
+  if (kind === 'store') {
+    const needle = arg.toLowerCase();
+    const select = /^(?:select|choose|set|make|shop|pick|use)\b.{0,30}$|my store|this store|select store/i;
+    const PICKABLE = CLICKABLE + ', [role=radio], [role=option], label';
+    const found = all(PICKABLE + ', [role=listitem], li, h2, h3, h4, h5, strong, span, p, div')
+      .filter(shown).map((el) => [el, norm(el.innerText || el.getAttribute('aria-label'))])
+      .filter(([, t]) => t && t.length <= 300 && t.toLowerCase().includes(needle))
+      .sort((a, b) => (inDialog(b[0]) - inDialog(a[0])) || (b[0].matches(PICKABLE) - a[0].matches(PICKABLE)) ||
+                      (a[1].length - b[1].length));
+    for (const [el, t] of found.slice(0, 1)) {
+      // a store's own card may carry the button that chooses it; never look beyond that card
+      for (let n = el, i = 0; n && i < 6; i++, n = n.parentElement) {
+        if (norm(n.innerText).length > 300) break;
+        const button = [...n.querySelectorAll(CLICKABLE)].filter(shown)
+          .find((b) => select.test(label(b)) && !/current location/i.test(label(b)));
+        if (button) return mark(button, t.slice(0, 80) + ' -> ' + label(button).slice(0, 40));
+        if (n.matches('li, article, tr, [role=listitem], [role=option], [role=radio], [role=row]')) break;
+      }
+      return mark(el.closest(PICKABLE) || el, t.slice(0, 80));
+    }
+    return '';
+  }
+  if (kind === 'confirm') {
+    const rx = /^(?:set as my store|make (?:this )?my store|select (?:this )?store|shop this store|choose (?:this )?store|confirm(?: store)?|save(?: store)?|update(?: store)?|done|apply)$/i;
+    const hit = all(CLICKABLE).filter((el) => shown(el) && inDialog(el)).find((b) => rx.test(label(b)));
+    return hit ? mark(hit, label(hit)) : '';
+  }
+  return '';
+}"""
+# What opens a shop's store or area finder, most specific first (matched against a control's text).
+_OPENERS = (
+    r"check (?:other |nearby |more |all )?stores?", r"check (?:store |in[- ]store |local )?(?:availability|stock|inventory)",
+    r"(?:store|in[- ]store|local) (?:availability|stock|inventory)", r"availability (?:in|at) (?:other |nearby )?stores?",
+    r"find (?:it )?in[- ](?:a )?store", r"(?:select|choose|change|find|pick|set|update) (?:a |your |my )?(?:preferred )?store",
+    r"(?:select|choose|change|set|update|enter|add) (?:your |my |a )?(?:location|zip|postal|post ?code|area)",
+    r"store pick ?up|pick ?up in[- ]store|free pick ?up|click (?:&|and) collect", r"^my store|^your store|^store:",
+    r"nearby stores?|see all stores|other stores|more stores", r"^pick ?up\b", r"^deliver(?:y|ing) to|^ship(?:ping)? to",
+)
+
 _CHALLENGE = re.compile(r"just a moment|attention required|verify(?:ing)? (?:that )?you are (?:a )?human|are you a robot|"
                         r"unusual traffic|captcha|press (?:&|and) hold|checking (?:if the site connection is secure|"
                         r"your browser)|enable javascript and cookies|access denied|request blocked|"
-                        r"pardon our interruption", re.I)
+                        r"pardon our interruption|powered and protected by", re.I)
 _PERSONAL_AUTOCOMPLETE = re.compile(
     r"\b(?:name|honorific-\w+|given-name|additional-name|family-name|nickname|username|new-password|"
     r"current-password|one-time-code|street-address|address-line\d|address-level\d|postal-code|cc-[\w-]+|"
@@ -261,6 +409,10 @@ _PERSONAL_AUTOCOMPLETE = re.compile(
 _PERSONAL_NAME = re.compile(r"\bpass ?(?:word|wd|code)\b|\be ?mail\b|\bphone(?: number)?\b|\bmobile ?number\b|\btel\b|"
                             r"\bcard ?(?:number|no)\b|\bcvv\b|\bcvc\b|\bsecurity ?code\b|\biban\b|\bssn\b|"
                             r"\bsocial ?security\b|\bdate ?of ?birth\b|\bbirthday\b|\blog ?in\b|\buser ?name\b")
+
+_AREA_NAME = re.compile(r"\bzip(?: ?code)?\b|\bpostal(?: ?code)?\b|\bpost ?code\b")
+_AREA_FIELD = re.compile(r"\bzip(?: ?code)?\b|\bpostal(?: ?code)?\b|\bpost ?code\b|\bcity\b|\btown\b|\blocation\b|"
+                         r"\baddress\b|\bnear\b|\bstore\b|\bstores\b|\bsuburb\b|\barea\b")
 
 _slots: dict = {}
 _slots_lock = threading.Lock()
@@ -333,14 +485,20 @@ def message_field(info: dict) -> bool:
 def refuse_field(info: dict) -> str:
     """Why `browse` must not type into a field ('' when it may): it never signs in or gives personal details."""
     kind = str(info.get("type") or "").lower()
-    if kind in ("password", "email", "tel", "file"):
+    words = " ".join(str(info.get(k) or "") for k in ("name", "id", "label", "placeholder"))
+    words = re.sub(r"[\W_]+", " ", re.sub(r"([a-z])([A-Z])", r"\1 \2", words)).lower()
+    auto = str(info.get("autocomplete") or "").lower()
+    # A ZIP/postal code on its own finds a store or a delivery area; among name, street, email or
+    # phone fields it is part of someone's address, and stays refused.
+    area = not info.get("company") and (bool(_AREA_NAME.search(words)) or "postal-code" in auto.split())
+    if kind in ("password", "email", "file") or (kind == "tel" and not area):
         return f"it is a{'n' if kind[0] in 'aeiou' else ''} {kind} field"
     if info.get("signin"):
         return "it is part of a sign-in form"
-    if _PERSONAL_AUTOCOMPLETE.search(str(info.get("autocomplete") or "").lower()):
+    if area:
+        auto = " ".join(t for t in auto.split() if t != "postal-code")
+    if _PERSONAL_AUTOCOMPLETE.search(auto):
         return "it asks for personal details"
-    words = " ".join(str(info.get(k) or "") for k in ("name", "id", "label", "placeholder"))
-    words = re.sub(r"[\W_]+", " ", re.sub(r"([a-z])([A-Z])", r"\1 \2", words)).lower()
     if _PERSONAL_NAME.search(words):
         return "it asks for personal details"
     return ""
@@ -468,6 +626,8 @@ class Visit:
     steps: list = field(default_factory=list)
     complete: bool = True        # every action ran and worked
     controls: list = field(default_factory=list)
+    data: list = field(default_factory=list)     # with capture: (url, parsed JSON) the page's scripts loaded
+    text: str = ""                               # with capture: the text the page showed
 
 
 class _Guard:
@@ -488,6 +648,8 @@ class _Guard:
         self.popups: list = []
         self.opened = ""                   # where the newest pop-up was going (it is stopped before it loads)
         self.page = None                   # the main tab
+        self.capture = False               # keep the JSON the page's scripts load (for `availability`)
+        self.pending: list = []
         self._hosts: dict = {}
 
     def _blocked_host(self, url: str) -> str:
@@ -582,6 +744,32 @@ class _Guard:
     def response(self, resp):
         if not self.tainted and self._blocked_host(resp.url):
             self.tainted = resp.url
+        if self.capture and len(self.pending) < 200:
+            try:
+                kind = (resp.headers.get("content-type") or "").lower()
+                if resp.request.resource_type in ("xhr", "fetch") and ("json" in kind or kind.startswith("text/plain")):
+                    self.pending.append(resp)
+            except Exception:
+                pass
+
+    def drain(self, v: "Visit"):
+        """Read the JSON responses that have finished arriving into v.data."""
+        waiting = []
+        for resp in self.pending:
+            try:
+                if resp.request in self.inflight:      # still arriving: reading it now could block
+                    waiting.append(resp)
+                    continue
+                if len(v.data) >= 80 or self._blocked_host(resp.url):
+                    continue
+                body = resp.body()
+                if body and len(body) <= 2_000_000:
+                    parsed = json.loads(body)
+                    if isinstance(parsed, (dict, list)) and parsed:
+                        v.data.append((resp.url, parsed))
+            except Exception:                          # gone with its page, or not JSON after all
+                continue
+        self.pending = waiting
 
 
 def _ms(seconds: float) -> int:
@@ -826,9 +1014,118 @@ def _act(page, guard: _Guard, step: dict) -> tuple:
     return True, "done, the page text did not change"
 
 
-def visit(f, url: str, actions: list = (), *, styles: bool = False, controls: bool = False) -> Visit:
+def location_field(info: dict) -> bool:
+    """A field of a store or delivery-area finder that a ZIP code or city may be typed into."""
+    if refuse_field(info) or message_field(info) or info.get("company"):
+        return False
+    words = " ".join(str(info.get(k) or "") for k in ("name", "id", "label", "placeholder"))
+    words = re.sub(r"[\W_]+", " ", re.sub(r"([a-z])([A-Z])", r"\1 \2", words)).lower()
+    return bool(_AREA_FIELD.search(words)) or "postal-code" in str(info.get("autocomplete") or "").lower().split()
+
+
+def _mark(page, kind: str, arg=None):
+    try:
+        return page.evaluate(_MARK_JS, [kind, arg])
+    except Exception:
+        return [] if kind == "fields" else ""
+
+
+def _press(page, guard, kind: str) -> bool:
+    """Click the control _MARK_JS tagged, and wait for the page to settle."""
+    el = page.locator(f'[data-openresearch-target="{kind}"]').first
+    try:
+        el.click(timeout=_ms(trace.clamp(4, 1)))
+    except Exception:
+        try:
+            el.evaluate("(e) => e.click()")
+        except Exception:
+            return False
+    page.wait_for_timeout(300)
+    guard.close_popups()
+    _settle(page, guard, 6, patient=False)
+    return True
+
+
+def _find_location_field(page):
+    """(locator, label) of the page's ZIP/city field, or (None, ''). A finder's own field (in a
+    dialog) is preferred to one in the page header."""
+    infos = [i for i in _mark(page, "fields") if isinstance(i, dict) and location_field(i)]
+    infos.sort(key=lambda i: (not i.get("in_dialog"), bool(i.get("in_header"))))
+    for info in infos[:1]:
+        name = info.get("label") or info.get("placeholder") or info.get("name") or "the location field"
+        return page.locator(f'[data-openresearch-target="field-{info["index"]}"]').first, name, info
+    return None, "", {}
+
+
+def _locate(page, guard: _Guard, v: Visit, location: str, store: str):
+    """Give the page's store finder an area, and choose a store from what it offers. Each thing
+    done is added to v.steps; a part that could not be done leaves v.complete False."""
+    def step(what: str, outcome: str, ok: bool = True):
+        v.steps.append(f"{len(v.steps) + 1}. {what}: {outcome}")
+        v.complete = v.complete and ok
+
+    def open_finder() -> bool:
+        opened = _mark(page, "opener", list(_OPENERS))
+        if not opened or not _press(page, guard, "opener"):
+            return False
+        step(f'open the store finder ("{opened[:60]}")', "done")
+        return True
+
+    forms0, opened = guard.stopped["form"], False
+    if location:
+        el, name, info = _find_location_field(page)
+        if el is None and open_finder():
+            opened = True
+            el, name, info = _find_location_field(page)
+        if el is None:
+            if not store:
+                step(f'give the area "{location}"', "no ZIP/postal code or location field was found on the page", False)
+                return
+        else:
+            url0, before = page.url, _text_length(page)
+            try:
+                guard.searched = location              # a finder may post the area to its own site, like a search
+                el.fill(location, timeout=_ms(trace.clamp(5, 1)))
+                el.press("Enter", timeout=_ms(trace.clamp(5, 1)))
+                after = _settle(page, guard, 7, patient=False)
+                if page.url == url0 and after == before and _mark(page, "submit") and _press(page, guard, "submit"):
+                    after = _text_length(page)
+            except Exception as e:
+                step(f'type "{location}" into "{name[:50]}"', "failed (" + _why(e).removeprefix("browser failed: ") + ")", False)
+                return
+            if guard.stopped["form"] > forms0:
+                step(f'type "{location}" into "{name[:50]}"', "stopped: that form would post data to the site", False)
+                return
+            step(f'type "{location}" into "{name[:50]}"',
+                 f"done, now at {page.url}" if page.url != url0 else
+                 f"done, page text {before:,} -> {after:,} characters" if after != before else
+                 "done, but the page text did not change")
+    if store and trace.remaining(99) > 6:
+        hit = _mark(page, "store", store)
+        if not hit and not opened and open_finder():
+            hit = _mark(page, "store", store)
+        if not hit:
+            step(f'choose the store "{store}"', "no store with that text is offered on the page", False)
+            return
+        if not _press(page, guard, "store"):
+            step(f'choose the store "{store}"', "it could not be clicked", False)
+            return
+        confirm = _mark(page, "confirm")
+        if confirm:
+            _press(page, guard, "confirm")
+        step(f'choose the store "{store}"', f'clicked "{hit}"' + (f', then "{confirm}"' if confirm else ""))
+    elif store:
+        step(f'choose the store "{store}"', "skipped, the call's time limit was near", False)
+
+
+def visit(f, url: str, actions: list = (), *, styles: bool = False, controls: bool = False,
+          capture: bool = False, locate: dict | None = None) -> Visit:
     """Open `url` in a fresh private browser, answer the cookie banner, run `actions`, and return the
-    page's HTML (shadow DOM included). Never raises: problems come back in .error."""
+    page's HTML (shadow DOM included). Never raises: problems come back in .error.
+
+    capture  also keep the JSON the page's scripts loaded (.data) and the text it showed (.text)
+    locate   {"location": ZIP or city, "store": name}: after the actions, give the page's store
+             finder that area and choose that store"""
     v = Visit(url=url)
     if not available():
         v.error = NOT_INSTALLED
@@ -840,11 +1137,12 @@ def visit(f, url: str, actions: list = (), *, styles: bool = False, controls: bo
                    "on this server); ask for this page on its own")
         return v
     guard, t0 = _Guard(f, styles), time.monotonic()
+    guard.capture = capture
     try:
         with sync_playwright() as p:
             browser = _launch(p)
             try:
-                _run(f, browser, guard, v, url, actions, controls)
+                _run(f, browser, guard, v, url, actions, controls, locate)
             finally:
                 browser.close()
     except Exception as e:
@@ -853,14 +1151,17 @@ def visit(f, url: str, actions: list = (), *, styles: bool = False, controls: bo
         slot.release()
     if guard.tainted:                      # whatever came from a private address must not be returned
         v.html, v.controls, v.error = "", [], f"blocked: the page reached a private-network address ({guard.tainted})"
+        v.data, v.text = [], ""
     trace.event("browser", url=url, ms=int((time.monotonic() - t0) * 1000), actions=len(actions),
+                **({"responses": len(v.data)} if capture else {}),
                 consent=v.consent, **({"note": v.error} if v.not_html else {"error": v.error}),
                 **({"postbacks": guard.postbacks} if guard.postbacks else {}),
                 **{f"stopped_{k}": n for k, n in guard.stopped.items()})
     return v
 
 
-def _run(f, browser, guard: _Guard, v: Visit, url: str, actions: list, want_controls: bool):
+def _run(f, browser, guard: _Guard, v: Visit, url: str, actions: list, want_controls: bool,
+         locate: dict | None = None):
     ua = f.cfg.browser_user_agent or plain_user_agent(browser.version)
     ctx = browser.new_context(
         user_agent=ua, locale="en-US", timezone_id="UTC", viewport={"width": 1280, "height": 800},
@@ -915,6 +1216,20 @@ def _run(f, browser, guard: _Guard, v: Visit, url: str, actions: list, want_cont
             v.complete = False
             kept = before if what.startswith("stopped") else None
             break
+        guard.drain(v)
+    if locate and v.complete and trace.remaining(99) > 8:
+        guard.drain(v)
+        _locate(page, guard, v, locate.get("location") or "", locate.get("store") or "")
+    elif locate and v.complete:
+        v.steps.append(f"{len(v.steps) + 1}. choose the store or area: skipped, the call's time limit was near")
+        v.complete = False
+    if guard.capture:
+        _quiet(page, guard, 3)
+        guard.drain(v)
+        try:
+            v.text = page.evaluate(_VISIBLE_TEXT)
+        except Exception:
+            v.text = ""
     if kept is None:
         try:
             title, length, sample = page.evaluate(_SUMMARY)
